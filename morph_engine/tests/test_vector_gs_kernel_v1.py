@@ -31,8 +31,10 @@ from morph_engine.vector_gs_kernel_v1.rules import StartGenerationRule
 from morph_engine.vector_gs_kernel_v1.rules import ExtendAndConnectTwoNodesRule
 from morph_engine.vector_gs_kernel_v1.rules import CloseStructureRule
 from morph_engine.vector_gs_kernel_v1.rules import CONNECTIVITY_FAMILY
+from morph_engine.vector_gs_kernel_v1.rules import RULE_FAMILIES
 from morph_engine.vector_gs_kernel_v1.rules import EndGenerationRule
 from morph_engine.vector_gs_kernel_v1.rules import SplitNodeRule
+from morph_engine.vector_gs_kernel_v1.rules import rule_family
 from morph_engine.vector_gs_kernel_v1.scenarios import make_concurrent_three_force_smoke_scenario
 from morph_engine.vector_gs_kernel_v1.scenarios import make_michell_diversity_cantilever_scenario
 from morph_engine.vector_gs_kernel_v1.scenarios import ReactionAngleConfiguration
@@ -1167,6 +1169,96 @@ def test_phase_admissibility_filters_rule_families_before_selection(state, expec
     kernel = VectorGSKernelV1(seed=0)
 
     assert {rule.name for rule in kernel._rules_for_phase(assembly)} == expected_rules
+
+
+def test_every_default_rule_has_exactly_one_semantic_family():
+    kernel = VectorGSKernelV1(seed=0)
+
+    assert set(RULE_FAMILIES) == {rule.name for rule in kernel.rules}
+    assert all(rule_family(rule) == RULE_FAMILIES[rule.name] for rule in kernel.rules)
+
+
+@pytest.mark.parametrize(
+    "state,expected_families",
+    [
+        (GenerationState.START, {"initialization"}),
+        (GenerationState.GO, {"creation", "modification", "connectivity"}),
+        (GenerationState.CLOSE, {"closure"}),
+        (VERIFY_PHASE, {"verification"}),
+        (GenerationState.END, set()),
+        (INCOMPLETE_PHASE, set()),
+    ],
+)
+def test_complete_phase_family_matrix_is_enforced_before_policy_selection(
+    state, expected_families
+):
+    assembly = make_default_cantilever_scenario()
+    assembly.state = state
+    kernel = VectorGSKernelV1(seed=0)
+
+    phase_rules = kernel._rules_for_phase(assembly)
+    assert {rule_family(rule) for rule in phase_rules} == expected_families
+    assert all(
+        proposal.rule_family in expected_families
+        for proposal in kernel._all_proposals(assembly)
+    )
+
+
+@pytest.mark.parametrize(
+    "seed,expected_selected_rules",
+    [
+        (10, ["StartGeneration", "CreateNode", "CreateNode", "SplitNode", "CreateNode",
+              "CloseStructure", "CloseStructure"]),
+        (48, ["StartGeneration", "CreateNode", "SplitNode", "CreateNode", "SplitNode"]),
+    ],
+)
+def test_paired_reference_seeds_preserve_proposal_and_selected_rule_order(
+    seed, expected_selected_rules
+):
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    proposals, _ = VectorGSKernelV1(seed=seed, growth_limit=4).enumerate_action_proposals(
+        assembly
+    )
+    expected_proposal_order = [
+        ("CreateNode", ("0",)),
+        ("SplitNode", ("0",)),
+        ("ConnectTwoNodes", ("0", "1")),
+        ("CreateNode", ("1",)),
+        ("SplitNode", ("1",)),
+        ("ConnectTwoNodes", ("1", "0")),
+        ("CreateNode", ("2",)),
+        ("SplitNode", ("2",)),
+        ("ConnectTwoNodes", ("2", "0")),
+    ]
+    assert [
+        (proposal.rule_name, tuple(proposal.target_node_ids)) for proposal in proposals
+    ] == expected_proposal_order
+
+    _, trace = VectorGSKernelV1(seed=seed, growth_limit=4).run(
+        make_default_cantilever_scenario(), max_steps=30
+    )
+    selected = [step for step in trace if step["proposal"] is not None]
+    assert [step["rule"] for step in selected] == expected_selected_rules
+    assert all(step["rule_name"] == step["rule"] for step in selected)
+    assert all(step["rule_family"] == step["proposal"]["rule_family"] for step in selected)
+    assert all(step["rule_name"] == step["proposal"]["rule_name"] for step in selected)
+
+    for proposal in proposals:
+        annotated = proposal.to_data()
+        legacy = {
+            key: value
+            for key, value in annotated.items()
+            if key not in {"rule_family", "rule_name"}
+        }
+        assert set(annotated) - set(legacy) == {"rule_family", "rule_name"}
+    for step in selected:
+        legacy = {
+            key: value
+            for key, value in step.items()
+            if key not in {"rule_family", "rule_name"}
+        }
+        assert set(step) - set(legacy) == {"rule_family", "rule_name"}
 
 
 def test_phase_machine_completes_after_growth_and_progressive_closure():

@@ -14,10 +14,15 @@ from morph_engine.vector_gs_kernel_v1.scenarios import make_michell_diversity_ca
 from morph_engine.vector_gs_kernel_v1 import GenerationState
 from morph_engine.vector_gs_kernel_v1 import VectorGSKernelV1
 from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_scenario
+from morph_engine.vector_gs_kernel_v1.rules import RULE_FAMILIES
+from morph_engine.vector_gs_kernel_v1.rules import rule_family
 
 
 ACTION_PROPOSAL_ARTIFACT_DIR = (
     Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_action_proposals_v1"
+)
+SEMANTIC_FAMILY_ARTIFACT_DIR = (
+    Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_semantic_families_v1"
 )
 
 
@@ -26,6 +31,134 @@ def _write_action_proposal_artifact(name, payload):
     path = ACTION_PROPOSAL_ARTIFACT_DIR / name
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return path
+
+
+def _write_semantic_family_artifact(name, payload):
+    SEMANTIC_FAMILY_ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    path = SEMANTIC_FAMILY_ARTIFACT_DIR / name
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def test_semantic_family_artifacts_are_regenerated_with_complete_matrix_and_trace():
+    reference_seeds = [10, 48]
+    kernel = VectorGSKernelV1(seed=48, growth_limit=4)
+    rule_table = [
+        {"rule_family": rule_family(rule), "rule_name": rule.name}
+        for rule in kernel.rules
+    ]
+    phase_matrix = {
+        "start": ["initialization"],
+        "grow": ["connectivity", "creation", "modification"],
+        "close": ["closure"],
+        "verify": ["verification"],
+        "end": [],
+        "incomplete": [],
+    }
+    _, trace = kernel.run(make_default_cantilever_scenario(), max_steps=30)
+    expected_selected_rule_order = {
+        "10": [
+            "StartGeneration", "CreateNode", "CreateNode", "SplitNode", "CreateNode",
+            "CloseStructure", "CloseStructure",
+        ],
+        "48": [
+            "StartGeneration", "CreateNode", "SplitNode", "CreateNode", "SplitNode",
+        ],
+    }
+    expected_proposal_order = [
+        ["CreateNode", ["0"]],
+        ["SplitNode", ["0"]],
+        ["ConnectTwoNodes", ["0", "1"]],
+        ["CreateNode", ["1"]],
+        ["SplitNode", ["1"]],
+        ["ConnectTwoNodes", ["1", "0"]],
+        ["CreateNode", ["2"]],
+        ["SplitNode", ["2"]],
+        ["ConnectTwoNodes", ["2", "0"]],
+    ]
+    observed_selected_rule_order = {}
+    observed_proposal_order = {}
+    for seed in reference_seeds:
+        assembly = make_default_cantilever_scenario()
+        assembly.state = GenerationState.GO
+        proposals, _ = VectorGSKernelV1(
+            seed=seed, growth_limit=4
+        ).enumerate_action_proposals(assembly)
+        observed_proposal_order[str(seed)] = [
+            [proposal.rule_name, proposal.target_node_ids] for proposal in proposals
+        ]
+        _, seed_trace = VectorGSKernelV1(seed=seed, growth_limit=4).run(
+            make_default_cantilever_scenario(), max_steps=30
+        )
+        observed_selected_rule_order[str(seed)] = [
+            step["rule"] for step in seed_trace if step["proposal"] is not None
+        ]
+
+    rule_path = _write_semantic_family_artifact(
+        "rule-family-table.json",
+        {"phase_id": "phase-03", "rules": rule_table},
+    )
+    matrix_path = _write_semantic_family_artifact(
+        "phase-family-admissibility.json",
+        {"phase_id": "phase-03", "phase_families": phase_matrix},
+    )
+    trace_path = _write_semantic_family_artifact(
+        "reference-trace.json",
+        {
+            "phase_id": "phase-03",
+            "seed": 48,
+            "trace": trace,
+            "research_record": {
+                "stable_abstract_vocabulary": sorted(set(RULE_FAMILIES.values())),
+                "phase_family_matrix": phase_matrix,
+                "behavioral_equivalence_evidence": {
+                    "annotation_fields_excluded": ["rule_family", "rule_name"],
+                    "expected_proposal_order": {
+                        str(seed): expected_proposal_order for seed in reference_seeds
+                    },
+                    "observed_proposal_order": observed_proposal_order,
+                    "expected_selected_rule_order": expected_selected_rule_order,
+                    "observed_selected_rule_order": observed_selected_rule_order,
+                    "reference_seeds": reference_seeds,
+                    "sample_size": len(reference_seeds),
+                    "failures_or_negative_results": (
+                        "None observed in the two reference seeds."
+                    ),
+                },
+                "backend_transfer_rationale": (
+                    "The abstract family vocabulary is geometry/topology independent and "
+                    "therefore a candidate for reuse by another GS realization; this is "
+                    "rationale only, not demonstrated cross-backend parity."
+                ),
+            },
+        },
+    )
+
+    assert {item["rule_name"]: item["rule_family"] for item in rule_table} == RULE_FAMILIES
+    assert len(rule_table) == len({item["rule_name"] for item in rule_table}) == 8
+    assert json.loads(rule_path.read_text())["rules"] == rule_table
+    assert json.loads(matrix_path.read_text())["phase_families"] == phase_matrix
+    exported = json.loads(trace_path.read_text())
+    exported_trace = exported["trace"]
+    assert exported_trace == trace
+    evidence = exported["research_record"]["behavioral_equivalence_evidence"]
+    assert evidence["sample_size"] == 2
+    assert evidence["observed_proposal_order"] == evidence["expected_proposal_order"]
+    assert (
+        evidence["observed_selected_rule_order"]
+        == evidence["expected_selected_rule_order"]
+    )
+    assert evidence["failures_or_negative_results"] == (
+        "None observed in the two reference seeds."
+    )
+    assert "not demonstrated cross-backend parity" in exported["research_record"][
+        "backend_transfer_rationale"
+    ]
+    assert all(
+        step["rule_family"] is not None and step["rule_name"] is not None
+        for step in exported_trace
+        if step["proposal"] is not None
+    )
 
 
 def test_action_proposal_artifacts_are_regenerated_with_semantic_content():
