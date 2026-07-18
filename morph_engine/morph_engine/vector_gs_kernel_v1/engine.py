@@ -1,3 +1,5 @@
+import hashlib
+import json
 import random
 
 from .model import ForceKind
@@ -9,6 +11,7 @@ from .rules import INITIALIZATION_FAMILY
 from .rules import MODIFICATION_FAMILY
 from .rules import VERIFICATION_FAMILY
 from .rules import default_rules
+from .rules import ActionProposal
 from .rules import RuleParameterConfiguration
 from .rules import rule_family
 
@@ -101,7 +104,10 @@ class VectorGSKernelV1:
         for node in assembly.active_nodes():
             feasible_families = []
             for rule in phase_rules:
-                proposals = rule.propose(assembly, node, self.rng)
+                proposals = [
+                    self._typed_proposal(assembly, rule, item, True)
+                    for item in rule.propose(assembly, node, self.rng)
+                ]
                 if proposals:
                     feasible_families.append((rule, proposals))
             if feasible_families:
@@ -142,18 +148,94 @@ class VectorGSKernelV1:
         return [weight / total for weight in weights]
 
     def _all_proposals(self, assembly):
-        phase_rules = self._rules_for_phase(assembly)
-        if assembly.state in {GenerationState.START, VERIFY_PHASE}:
-            proposals = []
-            for rule in phase_rules:
-                proposals.extend(rule.propose(assembly, None, self.rng))
-            return proposals
-
-        proposals = []
-        for node in assembly.active_nodes():
-            for rule in phase_rules:
-                proposals.extend(rule.propose(assembly, node, self.rng))
+        proposals, _, rng_state_after = self.enumerate_action_proposals(
+            assembly, include_rng_state=True
+        )
+        self.rng.setstate(rng_state_after)
         return proposals
+
+    def enumerate_action_proposals(self, assembly, include_rng_state=False):
+        """Return ordered feasible proposals and rejection diagnostics without mutation."""
+        assembly_before = assembly.to_data()
+        rng_state_before = self.rng.getstate()
+        local_rng = random.Random()
+        local_rng.setstate(rng_state_before)
+        phase_rules = self._rules_for_phase(assembly)
+        raw_proposals = []
+        rejected = []
+        if assembly.state in {GenerationState.START, VERIFY_PHASE}:
+            for rule in phase_rules:
+                generated = rule.propose(assembly, None, local_rng)
+                raw_proposals.extend((rule, item) for item in generated)
+                if not generated:
+                    rejected.append(self._typed_proposal(assembly, rule, None, False))
+        else:
+            for node in assembly.active_nodes():
+                for rule in phase_rules:
+                    generated = rule.propose(assembly, node, local_rng)
+                    raw_proposals.extend((rule, item) for item in generated)
+                    if not generated:
+                        rejected.append(self._typed_proposal(assembly, rule, node, False))
+        feasible = [self._typed_proposal(assembly, rule, item, True) for rule, item in raw_proposals]
+        if assembly.to_data() != assembly_before or self.rng.getstate() != rng_state_before:
+            raise RuntimeError("proposal enumeration mutated kernel state")
+        result = (feasible, rejected, local_rng.getstate())
+        return result if include_rng_state else result[:2]
+
+    def _typed_proposal(self, assembly, rule, raw, validity):
+        if validity:
+            targets = list(raw.target_node_ids)
+            parameters = dict(raw.params)
+        else:
+            targets = [] if raw is None else [raw.node_id]
+            parameters = {}
+        phase = semantic_phase(assembly.state)
+        before = len(assembly.active_nodes())
+        rejection_reason = None if validity else "no_feasible_rule_proposal"
+        identity = {
+            "rule_family": rule_family(rule),
+            "rule_name": rule.name,
+            "target_nodes": targets,
+            "parameters": parameters,
+            "phase": phase,
+        }
+        proposal_id = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:24]
+        predicted = before
+        if validity and hasattr(rule, "apply"):
+            clone = assembly.clone()
+            preview_rng = random.Random()
+            preview_rng.setstate(self.rng.getstate())
+            preview = ActionProposal(
+                proposal_id=proposal_id,
+                rule_family=rule_family(rule),
+                rule_name=rule.name,
+                target_nodes=targets,
+                parameters=parameters,
+                phase=phase,
+                front_count_before=before,
+                predicted_front_count_after=before,
+                entropy_rate=0.0,
+                validity=True,
+                weight=raw.weight,
+            )
+            rule.apply(clone, preview, preview_rng)
+            predicted = len(clone.active_nodes())
+        return ActionProposal(
+            proposal_id=proposal_id,
+            rule_family=rule_family(rule),
+            rule_name=rule.name,
+            target_nodes=targets,
+            parameters=parameters,
+            phase=phase,
+            front_count_before=before,
+            predicted_front_count_after=predicted,
+            entropy_rate=0.0,
+            validity=validity,
+            rejection_reason=rejection_reason,
+            weight=getattr(raw, "weight", getattr(rule, "weight", 1)),
+        )
 
     def _proposal_probabilities(self, proposals):
         if not proposals:
@@ -226,14 +308,20 @@ class VectorGSKernelV1:
             return []
         proposals = []
         for rule in phase_rules:
-            proposals.extend(rule.propose(assembly, node, self.rng))
+            proposals.extend(
+                self._typed_proposal(assembly, rule, item, True)
+                for item in rule.propose(assembly, node, self.rng)
+            )
         if proposals:
             return proposals
         for other in assembly.active_nodes():
             if other.node_id == node.node_id:
                 continue
             for rule in phase_rules:
-                proposals.extend(rule.propose(assembly, other, self.rng))
+                proposals.extend(
+                    self._typed_proposal(assembly, rule, item, True)
+                    for item in rule.propose(assembly, other, self.rng)
+                )
         return proposals
 
     def _closure_selection(self, assembly):
@@ -299,6 +387,7 @@ class VectorGSKernelV1:
                 "termination_reason": termination_reason,
                 "rule_family": None if rule is None else rule_family(rule),
                 "rule": None if proposal is None else proposal.rule_name,
+                "proposal": None if proposal is None else proposal.to_data(),
                 "targets": proposal_targets,
                 "params": proposal_params,
                 **selection,

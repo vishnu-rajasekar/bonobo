@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import pi
 
 from .geometry import add
@@ -62,11 +62,54 @@ def rule_family(rule):
 
 
 @dataclass
-class RuleProposal:
-    rule_name: str
-    target_node_ids: list[str]
-    params: dict
-    weight: int
+class ActionProposal:
+    proposal_id: str = ""
+    rule_family: str = ""
+    rule_name: str = ""
+    target_nodes: list[str] = field(default_factory=list)
+    parameters: dict = field(default_factory=dict)
+    phase: str = ""
+    front_count_before: int = 0
+    predicted_front_count_after: int = 0
+    entropy_rate: float = 0.0
+    validity: bool = True
+    rejection_reason: str | None = None
+    weight: int = 1
+
+    @property
+    def target_node_ids(self):
+        return self.target_nodes
+
+    @property
+    def params(self):
+        return self.parameters
+
+    def to_data(self):
+        return {
+            "proposal_id": self.proposal_id,
+            "rule_family": self.rule_family,
+            "rule_name": self.rule_name,
+            "target_nodes": list(self.target_nodes),
+            "parameters": dict(self.parameters),
+            "phase": self.phase,
+            "front_count_before": int(self.front_count_before),
+            "predicted_front_count_after": int(self.predicted_front_count_after),
+            "entropy_rate": float(self.entropy_rate),
+            "validity": bool(self.validity),
+            "rejection_reason": self.rejection_reason,
+        }
+
+
+class RuleProposal(ActionProposal):
+    """Compatibility constructor for rule-local, not-yet-typed proposals."""
+
+    def __init__(self, rule_name, target_node_ids, params, weight):
+        super().__init__(
+            rule_name=rule_name,
+            target_nodes=list(target_node_ids),
+            parameters=dict(params),
+            weight=weight,
+        )
 
 
 @dataclass(frozen=True)
