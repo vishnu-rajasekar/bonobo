@@ -395,6 +395,7 @@ class VectorGSKernelV1:
                 "phase_transition_reason": phase_transition_reason,
                 "termination_reason": termination_reason,
                 "rule_family": None if rule is None else rule_family(rule),
+                "rule_name": None if proposal is None else proposal.rule_name,
                 "rule": None if proposal is None else proposal.rule_name,
                 "proposal": None if proposal is None else proposal.to_data(),
                 "targets": proposal_targets,
