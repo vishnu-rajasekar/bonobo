@@ -494,6 +494,16 @@ def compute_kernel_metrics(assembly, trace=None):
     boundary_force_polygon = _boundary_force_polygon(assembly)
     member_force_diagnostics = compute_member_force_diagnostics(assembly)
     benchmark_complete = equilibrium_reached and support["support_connected"] and validity["geometrically_valid"]
+    selected = [step for step in trace if step.get("proposal") is not None]
+    entropy_counts = Counter(step["entropy_class"] for step in selected)
+    front_trajectory = []
+    if selected:
+        front_trajectory.append(selected[0]["active_front_count_before"])
+        front_trajectory.extend(step["active_front_count_after"] for step in selected)
+    elif trace:
+        front_trajectory = [trace[0]["active_front_count_before"]]
+    else:
+        front_trajectory = [len(assembly.active_nodes())]
 
     return {
         "accepted_step_count": len(trace),
@@ -515,4 +525,11 @@ def compute_kernel_metrics(assembly, trace=None):
         "member_force_diagnostics": member_force_diagnostics,
         "benchmark_validity": validity,
         "rule_counts": dict(rule_counts),
+        "entropy_class_counts": {
+            name: entropy_counts.get(name, 0)
+            for name in ("convergence", "stagnation", "divergence")
+        },
+        "entropy_trajectory": front_trajectory,
+        "maximum_front_count": max(front_trajectory),
+        "final_front_count": front_trajectory[-1],
     }

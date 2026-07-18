@@ -954,6 +954,43 @@ def test_typed_proposal_enumeration_is_complete_and_mutation_free():
     assert kernel.rng.getstate() == rng_before
 
 
+def test_every_feasible_proposal_has_mutation_free_entropy_prediction_and_class():
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    kernel = VectorGSKernelV1(seed=7)
+    state_before = assembly.to_data()
+    feasible, _ = kernel.enumerate_action_proposals(assembly)
+
+    assert feasible
+    for proposal in feasible:
+        assert proposal.entropy_rate == (
+            proposal.predicted_front_count_after - proposal.front_count_before
+        )
+        expected = (
+            "convergence" if proposal.entropy_rate < 0 else
+            "divergence" if proposal.entropy_rate > 0 else "stagnation"
+        )
+        assert proposal.entropy_class == expected
+    assert assembly.to_data() == state_before
+
+
+def test_selected_transition_entropy_prediction_matches_actual_delta():
+    _, trace = VectorGSKernelV1(seed=3).run(make_default_cantilever_scenario(), max_steps=12)
+    selected = [step for step in trace if step["proposal"] is not None]
+
+    assert selected
+    assert all(
+        step["active_front_count_predicted_after"] == step["active_front_count_after"]
+        for step in selected
+    )
+    assert all(
+        step["entropy_rate"]
+        == step["active_front_count_after"] - step["active_front_count_before"]
+        for step in selected
+    )
+    assert all(step["proposal"]["entropy_class"] == step["entropy_class"] for step in selected)
+
+
 def test_uniform_policy_assigns_equal_probability_and_ignores_rule_weights():
     proposals = [
         RuleProposal("CloseStructure", ["0"], {}, 1000),

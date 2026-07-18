@@ -34,6 +34,14 @@ def semantic_phase(state):
     return str(state)
 
 
+def entropy_class(entropy_rate):
+    if entropy_rate < 0:
+        return "convergence"
+    if entropy_rate > 0:
+        return "divergence"
+    return "stagnation"
+
+
 class VectorGSKernelV1:
     def __init__(
         self,
@@ -222,7 +230,7 @@ class VectorGSKernelV1:
             )
             rule.apply(clone, preview, preview_rng)
             predicted = len(clone.active_nodes())
-        return ActionProposal(
+        proposal = ActionProposal(
             proposal_id=proposal_id,
             rule_family=rule_family(rule),
             rule_name=rule.name,
@@ -231,11 +239,13 @@ class VectorGSKernelV1:
             phase=phase,
             front_count_before=before,
             predicted_front_count_after=predicted,
-            entropy_rate=0.0,
+            entropy_rate=float(predicted - before),
             validity=validity,
             rejection_reason=rejection_reason,
             weight=getattr(raw, "weight", getattr(rule, "weight", 1)),
         )
+        proposal.entropy_class = entropy_class(proposal.entropy_rate)
+        return proposal
 
     def _proposal_probabilities(self, proposals):
         if not proposals:
@@ -377,8 +387,7 @@ class VectorGSKernelV1:
         temporary_before = self._temporary_front_count(assembly) if temporary_before is None else temporary_before
         before_nodes = len(assembly.nodes) if before_nodes is None else before_nodes
         before_members = len(assembly.members) if before_members is None else before_members
-        trace.append(
-            {
+        transition = {
                 "step": len(trace),
                 "state": assembly.state,
                 "phase_before": semantic_phase(phase_before),
@@ -403,7 +412,19 @@ class VectorGSKernelV1:
                 "assembly_before": assembly_before,
                 "assembly_after": assembly.to_data(),
             }
-        )
+        if proposal is not None:
+            predicted_after = int(proposal.predicted_front_count_after)
+            actual_after = len(assembly.active_nodes())
+            rate = actual_after - active_before
+            transition["proposal"]["entropy_class"] = proposal.entropy_class
+            transition.update(
+                {
+                    "active_front_count_predicted_after": predicted_after,
+                    "entropy_rate": rate,
+                    "entropy_class": entropy_class(rate),
+                }
+            )
+        trace.append(transition)
 
     def _automatic_transition(
         self,
