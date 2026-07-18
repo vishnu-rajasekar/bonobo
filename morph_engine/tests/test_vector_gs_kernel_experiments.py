@@ -157,6 +157,12 @@ def test_run_kernel_batch_and_summary_shape(tmp_path):
     assert all("final_phase" in record for record in exported["runs"])
     assert all("growth_step_count" in record for record in exported["runs"])
     assert all("closure_step_count" in record for record in exported["runs"])
+    assert set(exported["aggregate_metrics"]["entropy_class_counts"]) == {
+        "convergence", "stagnation", "divergence"
+    }
+    assert "maximum_front_count" in exported["aggregate_metrics"]
+    assert "final_front_count" in exported["aggregate_metrics"]
+    assert all("entropy_trajectory" in record["final_metrics"] for record in exported["runs"])
 
 
 def test_kernel_cli_exports_step_budget_to_run_and_batch_artifacts(tmp_path, monkeypatch):

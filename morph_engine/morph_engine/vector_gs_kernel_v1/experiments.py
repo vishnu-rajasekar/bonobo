@@ -80,6 +80,9 @@ def _aggregate_batch_metrics(records):
             "total_tension_member_count": 0,
             "total_compression_member_count": 0,
             "total_unknown_member_count": 0,
+            "entropy_class_counts": {"convergence": 0, "stagnation": 0, "divergence": 0},
+            "maximum_front_count": 0,
+            "final_front_count": 0,
         }
 
     run_count = len(records)
@@ -109,6 +112,9 @@ def _aggregate_batch_metrics(records):
         for step in record["trace"]
         if step["phase_before"] != step["phase_after"]
     )
+    entropy_class_counts = Counter()
+    for record in records:
+        entropy_class_counts.update(record["final_metrics"]["entropy_class_counts"])
     for record in records:
         invalidity_reason_counts.update(
             record["final_metrics"].get("benchmark_validity", {}).get("invalid_reasons", [])
@@ -147,6 +153,16 @@ def _aggregate_batch_metrics(records):
         "total_unknown_member_count": sum(
             diagnostic.get("unknown_count", 0) for diagnostic in member_force_diagnostics
         ),
+        "entropy_class_counts": {
+            name: entropy_class_counts.get(name, 0)
+            for name in ("convergence", "stagnation", "divergence")
+        },
+        "maximum_front_count": max(
+            record["final_metrics"]["maximum_front_count"] for record in records
+        ),
+        "final_front_count": sum(
+            record["final_metrics"]["final_front_count"] for record in records
+        ) / float(run_count),
     }
 
 

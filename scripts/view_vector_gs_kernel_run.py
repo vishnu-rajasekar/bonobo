@@ -371,6 +371,8 @@ class KernelRunViewer:
         rendered["playback_selected_node"] = None if step_index == 0 else trace[step_index - 1].get("selected_active_node")
         rendered["playback_active_before"] = None if step_index == 0 else trace[step_index - 1].get("active_front_count_before")
         rendered["playback_active_after"] = None if step_index == 0 else trace[step_index - 1].get("active_front_count_after")
+        rendered["playback_entropy_rate"] = None if step_index == 0 else trace[step_index - 1].get("entropy_rate")
+        rendered["playback_entropy_class"] = None if step_index == 0 else trace[step_index - 1].get("entropy_class")
         rendered["playback_ray_combination"] = None if step_index == 0 else trace[step_index - 1].get("params", {}).get("ray_combination")
         transition = None if step_index == 0 else trace[step_index - 1]
         rendered["playback_phase_before"] = (
@@ -469,11 +471,11 @@ class KernelRunViewer:
                 "Kernel Run {0}/{1}: {2}\n"
                 "rule state {3}/{4}: {5} nodes={6}\n"
                 "transition={7} form_changed={8}\n"
-                "selected_node={9} active_fronts={10}->{11} rays={12}\n"
-                "phase={13}->{14} reason={15} growth={16} closure={17}\n"
-                "state={18} residual={19}\n"
-                "benchmark_complete={20} valid={21} support_connected={22}\n"
-                "invalid_reasons={23} termination={24}".format(
+                "selected_node={9} active_fronts={10}->{11} entropy={12} ({13}) rays={14}\n"
+                "phase={15}->{16} reason={17} growth={18} closure={19}\n"
+                "state={20} residual={21}\n"
+                "benchmark_complete={22} valid={23} support_connected={24}\n"
+                "invalid_reasons={25} termination={26}".format(
                     self.current_index + 1,
                     len(self.run_dirs),
                     payload["run_dir"].name,
@@ -486,6 +488,8 @@ class KernelRunViewer:
                     payload["playback_selected_node"] or "none",
                     payload["playback_active_before"] if payload["playback_active_before"] is not None else "n/a",
                     payload["playback_active_after"] if payload["playback_active_after"] is not None else "n/a",
+                    payload["playback_entropy_rate"] if payload["playback_entropy_rate"] is not None else "n/a",
+                    payload["playback_entropy_class"] or "n/a",
                     ray_combination,
                     payload["playback_phase_before"],
                     payload["playback_phase_after"],
