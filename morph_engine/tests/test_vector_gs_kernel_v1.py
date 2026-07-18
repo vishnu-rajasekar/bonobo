@@ -928,6 +928,32 @@ def test_kernel_policy_controls_proposal_selection_mode():
     assert uniform_pick.rule_name == "LightRule"
 
 
+def test_typed_proposal_enumeration_is_complete_and_mutation_free():
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    kernel = VectorGSKernelV1(seed=7)
+    assembly_before = assembly.to_data()
+    rng_before = kernel.rng.getstate()
+
+    feasible, rejected = kernel.enumerate_action_proposals(assembly)
+    repeated_feasible, repeated_rejected = kernel.enumerate_action_proposals(assembly)
+
+    required = {
+        "proposal_id", "rule_family", "rule_name", "target_nodes", "parameters",
+        "phase", "front_count_before", "predicted_front_count_after", "entropy_rate",
+        "validity", "rejection_reason",
+    }
+    assert feasible
+    assert rejected
+    assert all(set(item.to_data()) == required for item in feasible + rejected)
+    assert all(item.validity and item.rejection_reason is None for item in feasible)
+    assert all(not item.validity and item.rejection_reason for item in rejected)
+    assert [item.to_data() for item in feasible] == [item.to_data() for item in repeated_feasible]
+    assert [item.to_data() for item in rejected] == [item.to_data() for item in repeated_rejected]
+    assert assembly.to_data() == assembly_before
+    assert kernel.rng.getstate() == rng_before
+
+
 def test_uniform_policy_assigns_equal_probability_and_ignores_rule_weights():
     proposals = [
         RuleProposal("CloseStructure", ["0"], {}, 1000),

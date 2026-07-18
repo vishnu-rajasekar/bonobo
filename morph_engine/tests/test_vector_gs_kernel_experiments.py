@@ -11,6 +11,74 @@ from morph_engine.vector_gs_kernel_v1.experiments import run_kernel_episode
 from morph_engine.vector_gs_kernel_v1.export import export_batch_summary
 from morph_engine.vector_gs_kernel_v1.export import export_run
 from morph_engine.vector_gs_kernel_v1.scenarios import make_michell_diversity_cantilever_scenario
+from morph_engine.vector_gs_kernel_v1 import GenerationState
+from morph_engine.vector_gs_kernel_v1 import VectorGSKernelV1
+from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_scenario
+
+
+ACTION_PROPOSAL_ARTIFACT_DIR = (
+    Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_action_proposals_v1"
+)
+
+
+def _write_action_proposal_artifact(name, payload):
+    ACTION_PROPOSAL_ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    path = ACTION_PROPOSAL_ARTIFACT_DIR / name
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def test_action_proposal_artifacts_are_regenerated_with_semantic_content():
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    kernel = VectorGSKernelV1(seed=11, policy_id="rule_uniform_random_v1")
+    state_before = assembly.to_data()
+    rng_before = kernel.rng.getstate()
+    feasible, rejected = kernel.enumerate_action_proposals(assembly)
+    feasible_again, rejected_again = kernel.enumerate_action_proposals(assembly)
+    selected = feasible[0]
+    rule = kernel._rule_for(selected)
+    applied = rule.apply(assembly.clone(), selected, __import__("random").Random(11))
+    applied_history = applied.history[-1].to_data()
+
+    proposal_path = _write_action_proposal_artifact(
+        "feasible-and-rejected-proposals.json",
+        {
+            "phase_id": "phase-01",
+            "feasible": [item.to_data() for item in feasible],
+            "rejected": [item.to_data() for item in rejected],
+        },
+    )
+    reconstruction_path = _write_action_proposal_artifact(
+        "selected-action-reconstruction.json",
+        {
+            "phase_id": "phase-01",
+            "selected_proposal": selected.to_data(),
+            "reconstructed_applied_action": applied_history,
+        },
+    )
+    determinism_path = _write_action_proposal_artifact(
+        "determinism-comparison.json",
+        {
+            "phase_id": "phase-01",
+            "ordered_proposal_sets_equal": [item.to_data() for item in feasible] == [item.to_data() for item in feasible_again],
+            "ordered_rejection_sets_equal": [item.to_data() for item in rejected] == [item.to_data() for item in rejected_again],
+            "selected_proposal_ids_equal": selected.proposal_id == feasible_again[0].proposal_id,
+            "serialized_state_unchanged": assembly.to_data() == state_before,
+            "rng_state_unchanged": kernel.rng.getstate() == rng_before,
+        },
+    )
+
+    proposal_payload = json.loads(proposal_path.read_text())
+    reconstruction_payload = json.loads(reconstruction_path.read_text())
+    determinism_payload = json.loads(determinism_path.read_text())
+    assert proposal_payload["feasible"] and proposal_payload["rejected"]
+    assert all(item["validity"] for item in proposal_payload["feasible"])
+    assert all(not item["validity"] and item["rejection_reason"] for item in proposal_payload["rejected"])
+    assert reconstruction_payload["selected_proposal"]["rule_name"] == applied_history["rule_name"]
+    assert reconstruction_payload["selected_proposal"]["target_nodes"] == applied_history["target_node_ids"]
+    assert reconstruction_payload["selected_proposal"]["parameters"] == applied_history["params"]
+    assert all(value is True for key, value in determinism_payload.items() if key.endswith(("_equal", "_unchanged")))
 
 
 def test_run_kernel_episode_is_reproducible_for_same_seed():
