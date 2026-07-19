@@ -17,8 +17,11 @@ from .rules import rule_family
 
 
 GDGS_NODE_RULE_UNIFORM_POLICY_ID = "gdgs_node_rule_uniform_v1"
-PROPOSAL_INSTANCE_UNIFORM_POLICY_ID = "rule_uniform_random_v1"
+PROPOSAL_INSTANCE_UNIFORM_POLICY_ID = "proposal_instance_uniform_v1"
+ENTROPY_CONVERGENT_POLICY_ID = "entropy_convergent_v1"
+ENTROPY_STAGNANT_POLICY_ID = "entropy_stagnant_v1"
 RULE_WEIGHTED_RANDOM_POLICY_ID = "rule_weighted_random_v1"
+_LEGACY_UNIFORM_POLICY_ID = "rule_uniform_random_v1"
 
 GROW_PHASE = GenerationState.GO
 VERIFY_PHASE = "verify"
@@ -26,6 +29,134 @@ INCOMPLETE_PHASE = "incomplete"
 
 _GROW_FAMILIES = {CREATION_FAMILY, MODIFICATION_FAMILY, CONNECTIVITY_FAMILY}
 _TERMINAL_PHASES = {GenerationState.END, INCOMPLETE_PHASE}
+
+
+class NeutralProposalPolicy:
+    """Mutation-free selection over an already-feasible proposal sequence."""
+
+    def __init__(self, policy_id):
+        self.policy_id = str(policy_id)
+        self.last_explanation = None
+
+    def select(self, state, feasible_proposals, rng):
+        proposals = list(feasible_proposals)
+        if not proposals:
+            self.last_explanation = {
+                "policy_id": self.policy_id,
+                "basis": "no_feasible_proposals",
+                "feasible_proposal_count": 0,
+                "selected_proposal_id": None,
+            }
+            return None
+        if not all(proposal.validity for proposal in proposals):
+            raise ValueError("policy input must contain only feasible proposals")
+        has_declared_gdgs_groups = (
+            self.policy_id == GDGS_NODE_RULE_UNIFORM_POLICY_ID
+            and isinstance(state, dict)
+            and bool(state.get("gdgs_groups"))
+        )
+        if len(proposals) == 1 and not has_declared_gdgs_groups:
+            selected = proposals[0]
+            self.last_explanation = {
+                "policy_id": self.policy_id,
+                "basis": "single_feasible_proposal",
+                "feasible_proposal_count": 1,
+                "candidate_count": 1,
+                "selected_proposal_id": selected.proposal_id,
+                "declared_entropy_rate": selected.entropy_rate,
+                "goal_score": None,
+            }
+            return selected
+
+        candidates = proposals
+        basis = "uniform_over_feasible_proposal_instances"
+        if self.policy_id == GDGS_NODE_RULE_UNIFORM_POLICY_ID:
+            declared_groups = (
+                state.get("gdgs_groups")
+                if isinstance(state, dict)
+                else None
+            )
+            if declared_groups:
+                by_id = {proposal.proposal_id: proposal for proposal in proposals}
+                selected_node_group = declared_groups[
+                    rng.randrange(0, len(declared_groups))
+                ]
+                rule_groups = selected_node_group["rule_groups"]
+                total = sum(group["weight"] for group in rule_groups)
+                pick = rng.uniform(0.0, float(total))
+                running = 0.0
+                selected_rule_group = rule_groups[-1]
+                for group in rule_groups:
+                    running += group["weight"]
+                    if pick <= running:
+                        selected_rule_group = group
+                        break
+                selected = by_id[selected_rule_group["proposal_ids"][0]]
+                self.last_explanation = {
+                    "policy_id": self.policy_id,
+                    "basis": "opaque_node_then_weighted_rule_group",
+                    "feasible_proposal_count": len(proposals),
+                    "candidate_count": len(
+                        selected_rule_group["proposal_ids"]
+                    ),
+                    "selected_proposal_id": selected.proposal_id,
+                    "declared_entropy_rate": selected.entropy_rate,
+                    "goal_score": None,
+                }
+                return selected
+            groups = []
+            for proposal in proposals:
+                opaque_target = proposal.target_node_ids[0] if proposal.target_node_ids else None
+                group = next((item for item in groups if item[0] == opaque_target), None)
+                if group is None:
+                    group = [opaque_target, []]
+                    groups.append(group)
+                group[1].append(proposal)
+            candidates = groups[rng.randrange(0, len(groups))][1]
+            families = []
+            for proposal in candidates:
+                family = next(
+                    (item for item in families if item[0] == proposal.rule_name), None
+                )
+                if family is None:
+                    family = [proposal.rule_name, []]
+                    families.append(family)
+                family[1].append(proposal)
+            total = sum(max(1, items[0].weight) for _, items in families)
+            pick = rng.uniform(0.0, total)
+            running = 0.0
+            selected_family = families[-1]
+            for family in families:
+                running += max(1, family[1][0].weight)
+                if pick <= running:
+                    selected_family = family
+                    break
+            candidates = selected_family[1]
+            basis = "uniform_node_then_weighted_feasible_rule_family"
+        elif self.policy_id in {PROPOSAL_INSTANCE_UNIFORM_POLICY_ID, _LEGACY_UNIFORM_POLICY_ID}:
+            pass
+        elif self.policy_id == ENTROPY_CONVERGENT_POLICY_ID:
+            minimum = min(proposal.entropy_rate for proposal in proposals)
+            candidates = [proposal for proposal in proposals if proposal.entropy_rate == minimum]
+            basis = "minimum_declared_proposal_entropy"
+        elif self.policy_id == ENTROPY_STAGNANT_POLICY_ID:
+            minimum = min(abs(proposal.entropy_rate) for proposal in proposals)
+            candidates = [proposal for proposal in proposals if abs(proposal.entropy_rate) == minimum]
+            basis = "declared_proposal_entropy_nearest_zero"
+        else:
+            raise ValueError("Unsupported kernel policy_id: {0}".format(self.policy_id))
+
+        selected = candidates[0] if self.policy_id == GDGS_NODE_RULE_UNIFORM_POLICY_ID else candidates[rng.randrange(0, len(candidates))]
+        self.last_explanation = {
+            "policy_id": self.policy_id,
+            "basis": basis,
+            "feasible_proposal_count": len(proposals),
+            "candidate_count": len(candidates),
+            "selected_proposal_id": selected.proposal_id,
+            "declared_entropy_rate": selected.entropy_rate,
+            "goal_score": None,
+        }
+        return selected
 
 
 def semantic_phase(state):
@@ -68,10 +199,14 @@ class VectorGSKernelV1:
         self.rule_source = "custom_rules" if rules is not None else "configured_default_rules"
         self.rng = random.Random(seed)
         self.policy_id = str(policy_id)
+        self.policy = NeutralProposalPolicy(self.policy_id)
         self.growth_limit = self._resolve_growth_limit(growth_limit)
         if self.policy_id not in {
             GDGS_NODE_RULE_UNIFORM_POLICY_ID,
             PROPOSAL_INSTANCE_UNIFORM_POLICY_ID,
+            _LEGACY_UNIFORM_POLICY_ID,
+            ENTROPY_CONVERGENT_POLICY_ID,
+            ENTROPY_STAGNANT_POLICY_ID,
             RULE_WEIGHTED_RANDOM_POLICY_ID,
         }:
             raise ValueError("Unsupported kernel policy_id: {0}".format(self.policy_id))
@@ -124,29 +259,60 @@ class VectorGSKernelV1:
         context = self._selection_context(eligible)
         if not eligible:
             return None, context
-        node, feasible_families = eligible_with_families[
-            self.rng.randrange(0, len(eligible_with_families))
+        feasible_proposals = [
+            proposal
+            for _, feasible_families in eligible_with_families
+            for _, proposals in feasible_families
+            for proposal in proposals
         ]
-        families = [item[0] for item in feasible_families]
-        context["selected_active_node"] = node.node_id
-        context["applicable_rule_families"] = [rule.name for rule in families]
-        context["rule_family_weights"] = {rule.name: max(1, rule.weight) for rule in families}
-        probabilities = self._rule_family_probabilities(families)
-        pick = self.rng.uniform(0.0, 1.0)
-        running = 0.0
-        selected_rule = families[-1]
-        for rule, probability in zip(families, probabilities):
-            running += probability
-            if pick <= running:
-                selected_rule = rule
-                break
-        context["selected_rule_family"] = selected_rule.name
-        selected_proposals = next(
-            proposals
-            for rule, proposals in feasible_families
-            if rule is selected_rule
+        policy_state = {
+            "phase": semantic_phase(assembly.state),
+            "gdgs_groups": [
+                {
+                    "rule_groups": [
+                        {
+                            "weight": max(1, rule.weight),
+                            "proposal_ids": [
+                                proposal.proposal_id for proposal in proposals
+                            ],
+                        }
+                        for rule, proposals in feasible_families
+                    ]
+                }
+                for _, feasible_families in eligible_with_families
+            ],
+        }
+        selected = self.policy.select(
+            policy_state,
+            feasible_proposals,
+            self.rng,
         )
-        return selected_proposals[0], context
+        selected_entry = next(
+            (node, rule, proposals)
+            for node, feasible_families in eligible_with_families
+            for rule, proposals in feasible_families
+            if any(
+                proposal.proposal_id == selected.proposal_id
+                for proposal in proposals
+            )
+        )
+        node, selected_rule, _ = selected_entry
+        feasible_families = next(
+            families
+            for candidate, families in eligible_with_families
+            if candidate is node
+        )
+        context["selected_active_node"] = node.node_id
+        context["applicable_rule_families"] = [
+            rule.name for rule, _ in feasible_families
+        ]
+        context["rule_family_weights"] = {
+            rule.name: max(1, rule.weight)
+            for rule, _ in feasible_families
+        }
+        context["selected_rule_family"] = selected_rule.name
+        context["policy_decision"] = dict(self.policy.last_explanation)
+        return selected, context
 
     def _rule_family_probabilities(self, families):
         if not families:
@@ -250,7 +416,7 @@ class VectorGSKernelV1:
     def _proposal_probabilities(self, proposals):
         if not proposals:
             return []
-        if self.policy_id == PROPOSAL_INSTANCE_UNIFORM_POLICY_ID:
+        if self.policy_id in {PROPOSAL_INSTANCE_UNIFORM_POLICY_ID, _LEGACY_UNIFORM_POLICY_ID}:
             probability = 1.0 / float(len(proposals))
             return [probability for _ in proposals]
         if self.policy_id != RULE_WEIGHTED_RANDOM_POLICY_ID:
@@ -262,8 +428,8 @@ class VectorGSKernelV1:
     def _select_proposal(self, proposals):
         if not proposals:
             return None
-        if self.policy_id == PROPOSAL_INSTANCE_UNIFORM_POLICY_ID:
-            return proposals[self.rng.randrange(0, len(proposals))]
+        if self.policy_id in {PROPOSAL_INSTANCE_UNIFORM_POLICY_ID, _LEGACY_UNIFORM_POLICY_ID, ENTROPY_CONVERGENT_POLICY_ID, ENTROPY_STAGNANT_POLICY_ID}:
+            return self.policy.select(None, proposals, self.rng)
         if self.policy_id != RULE_WEIGHTED_RANDOM_POLICY_ID:
             raise ValueError("Unsupported kernel policy_id: {0}".format(self.policy_id))
         total = sum(max(1, proposal.weight) for proposal in proposals)
@@ -272,8 +438,8 @@ class VectorGSKernelV1:
         for proposal in proposals:
             running += max(1, proposal.weight)
             if pick <= running:
-                return proposal
-        return proposals[-1]
+                return self.policy.select(None, [proposal], self.rng)
+        return self.policy.select(None, [proposals[-1]], self.rng)
 
     def _rule_for(self, proposal):
         for rule in self.rules:
@@ -293,7 +459,7 @@ class VectorGSKernelV1:
     def _growth_selection(self, assembly):
         if self.policy_id == GDGS_NODE_RULE_UNIFORM_POLICY_ID:
             return self._gdgs_node_first_selection(assembly)
-        if self.policy_id == PROPOSAL_INSTANCE_UNIFORM_POLICY_ID:
+        if self.policy_id in {PROPOSAL_INSTANCE_UNIFORM_POLICY_ID, _LEGACY_UNIFORM_POLICY_ID, ENTROPY_CONVERGENT_POLICY_ID, ENTROPY_STAGNANT_POLICY_ID}:
             proposals = self._all_proposals(assembly)
         else:
             proposals = self._weighted_growth_proposals(assembly)
@@ -309,6 +475,8 @@ class VectorGSKernelV1:
                 "selected_rule_family": proposal.rule_name if proposal else None,
             }
         )
+        if self.policy.last_explanation is not None:
+            context["policy_decision"] = dict(self.policy.last_explanation)
         return proposal, context
 
     def _weighted_growth_proposals(self, assembly):
@@ -348,6 +516,15 @@ class VectorGSKernelV1:
                 "selected_rule_family": proposal.rule_name if proposal else None,
             }
         )
+        context["policy_decision"] = {
+            "policy_id": self.policy_id,
+            "basis": "phase_controlled_uniform_closure",
+            "feasible_proposal_count": len(proposals),
+            "candidate_count": len(proposals),
+            "selected_proposal_id": proposal.proposal_id if proposal else None,
+            "declared_entropy_rate": proposal.entropy_rate if proposal else None,
+            "goal_score": None,
+        }
         return proposal, context
 
     def _temporary_front_count(self, assembly):

@@ -16,6 +16,8 @@ from morph_engine.vector_gs_kernel_v1 import VectorGSKernelV1
 from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_scenario
 from morph_engine.vector_gs_kernel_v1.rules import RULE_FAMILIES
 from morph_engine.vector_gs_kernel_v1.rules import rule_family
+from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
+from morph_engine.vector_gs_kernel_v1 import NeutralProposalPolicy
 
 
 ACTION_PROPOSAL_ARTIFACT_DIR = (
@@ -24,6 +26,192 @@ ACTION_PROPOSAL_ARTIFACT_DIR = (
 SEMANTIC_FAMILY_ARTIFACT_DIR = (
     Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_semantic_families_v1"
 )
+NEUTRAL_POLICY_ARTIFACT_DIR = (
+    Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_neutral_policies_v1"
+)
+
+
+def _write_neutral_policy_artifact(name, payload):
+    NEUTRAL_POLICY_ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    path = NEUTRAL_POLICY_ARTIFACT_DIR / name
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def _neutral_proposal(proposal_id, family, target, entropy):
+    return ActionProposal(
+        proposal_id=proposal_id,
+        rule_family=family,
+        rule_name=family,
+        target_nodes=[target],
+        parameters={},
+        phase="grow",
+        front_count_before=2,
+        predicted_front_count_after=2 + entropy,
+        entropy_rate=float(entropy),
+        validity=True,
+        weight=1,
+    )
+
+
+def test_neutral_policy_contract_determinism_baseline_and_relabel_invariance():
+    import random
+
+    policy_ids = [
+        "gdgs_node_rule_uniform_v1",
+        "proposal_instance_uniform_v1",
+        "entropy_convergent_v1",
+        "entropy_stagnant_v1",
+    ]
+    proposals = [
+        _neutral_proposal("a-create", "creation", "a", 1),
+        _neutral_proposal("a-connect", "connectivity", "a", -1),
+        _neutral_proposal("b-split", "modification", "b", 0),
+    ]
+    relabeled = [
+        _neutral_proposal(item.proposal_id, item.rule_family, {"a": "z", "b": "q"}[item.target_node_ids[0]], int(item.entropy_rate))
+        for item in proposals
+    ]
+    decisions = {}
+    relabel_checks = {}
+    for policy_id in policy_ids:
+        first_policy = NeutralProposalPolicy(policy_id)
+        first = first_policy.select("grow", proposals, random.Random(19))
+        second = NeutralProposalPolicy(policy_id).select("grow", proposals, random.Random(19))
+        renamed = NeutralProposalPolicy(policy_id).select("grow", relabeled, random.Random(19))
+        assert first.proposal_id == second.proposal_id
+        assert first.rule_family == renamed.rule_family
+        assert first.validity
+        assert first_policy.last_explanation["goal_score"] is None
+        def selection_sequence():
+            sequence_policy = NeutralProposalPolicy(policy_id)
+            sequence_rng = random.Random(19)
+            return [
+                sequence_policy.select(
+                    "grow", proposals, sequence_rng
+                ).proposal_id
+                for _ in range(5)
+            ]
+
+        first_sequence = selection_sequence()
+        second_sequence = selection_sequence()
+        assert first_sequence == second_sequence
+        decisions[policy_id] = {
+            "selected_proposal_id": first.proposal_id,
+            "selected_rule_family": first.rule_family,
+            "explanation": first_policy.last_explanation,
+            "first_proposal_sequence": first_sequence,
+            "second_proposal_sequence": second_sequence,
+            "sequences_equal": first_sequence == second_sequence,
+        }
+        relabel_checks[policy_id] = {
+            "original_rule_family": first.rule_family,
+            "relabeled_rule_family": renamed.rule_family,
+            "equal": first.rule_family == renamed.rule_family,
+        }
+
+    reference_seeds = [10, 48]
+    expected = {
+        "10": [
+            "StartGeneration", "CreateNode", "CreateNode", "CreateNode",
+            "ConnectTwoNodes", "CloseStructure", "CloseStructure",
+        ],
+        "48": [
+            "StartGeneration", "ConnectTwoNodes", "ConnectTwoNodes",
+            "ConnectTwoNodes", "CreateNode", "CloseStructure",
+            "CloseStructure", "CloseStructure", "EndGeneration",
+        ],
+    }
+    observed = {}
+    for seed in reference_seeds:
+        _, trace = VectorGSKernelV1(
+            seed=seed,
+            growth_limit=4,
+            policy_id="gdgs_node_rule_uniform_v1",
+        ).run(
+            make_default_cantilever_scenario(), max_steps=30
+        )
+        observed[str(seed)] = [step["rule"] for step in trace if step["proposal"] is not None]
+    assert observed == expected
+
+    contract_path = _write_neutral_policy_artifact("policy-interface-contract.json", {
+        "phase_id": "phase-04",
+        "signature": "select(state, feasible_proposals, rng) -> ActionProposal",
+        "policy_ids": policy_ids,
+        "input_contract": "Only validity=true typed proposals; policy does not enumerate or realize rules.",
+        "forbidden_inputs": ["invalid_proposals", "node_id_semantics", "absolute_coordinates", "scenario_names", "benchmark_completion_flags"],
+        "goal_score": None,
+    })
+    trace_path = _write_neutral_policy_artifact("per-policy-decision-trace.json", {
+        "phase_id": "phase-04", "seed": 19, "decisions": decisions,
+    })
+    baseline_path = _write_neutral_policy_artifact("baseline-equivalence.json", {
+        "phase_id": "phase-04", "reference_phase": "phase-03",
+        "baseline_commit": "9520a89131580c8802833507353eac0aa93b9ccb",
+        "baseline_policy_id": "gdgs_node_rule_uniform_v1", "seeds": reference_seeds,
+        "expected_rule_sequences": expected, "observed_rule_sequences": observed,
+        "equivalent": observed == expected,
+    })
+    relabel_path = _write_neutral_policy_artifact("node-relabel-invariance.json", {
+        "phase_id": "phase-04", "seed": 19, "mapping": {"a": "z", "b": "q"},
+        "family_level_checks": relabel_checks,
+        "all_equal": all(item["equal"] for item in relabel_checks.values()),
+    })
+    assert all(path.exists() for path in (contract_path, trace_path, baseline_path, relabel_path))
+
+
+def test_neutral_policy_rejects_invalid_proposal_input_and_entropy_uses_declared_value_only():
+    import random
+
+    proposals = [
+        _neutral_proposal("convergent", "creation", "a", -1),
+        _neutral_proposal("stagnant", "modification", "b", 0),
+    ]
+    assert NeutralProposalPolicy("entropy_convergent_v1").select(None, proposals, random.Random(0)).proposal_id == "convergent"
+    assert NeutralProposalPolicy("entropy_stagnant_v1").select(None, proposals, random.Random(0)).proposal_id == "stagnant"
+    proposals[0].validity = False
+    with pytest.raises(ValueError, match="only feasible"):
+        NeutralProposalPolicy("proposal_instance_uniform_v1").select(None, proposals, random.Random(0))
+
+
+def test_neutral_policy_singleton_selection_does_not_consume_rng():
+    import random
+
+    rng = random.Random(23)
+    state_before = rng.getstate()
+    selected = NeutralProposalPolicy("gdgs_node_rule_uniform_v1").select(
+        None, [_neutral_proposal("only", "creation", "opaque", 1)], rng
+    )
+
+    assert selected.proposal_id == "only"
+    assert rng.getstate() == state_before
+
+
+def test_production_gdgs_policy_receives_multiple_feasible_proposals():
+    kernel = VectorGSKernelV1(
+        seed=10,
+        growth_limit=4,
+        policy_id="gdgs_node_rule_uniform_v1",
+    )
+    delegate = kernel.policy
+    proposal_counts = []
+
+    class RecordingPolicy:
+        last_explanation = None
+
+        def select(self, state, feasible_proposals, rng):
+            proposal_counts.append(len(feasible_proposals))
+            selected = delegate.select(state, feasible_proposals, rng)
+            self.last_explanation = delegate.last_explanation
+            return selected
+
+    kernel.policy = RecordingPolicy()
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    proposal, _ = kernel._growth_selection(assembly)
+
+    assert proposal is not None
+    assert proposal_counts and proposal_counts[0] > 1
 
 
 def _write_action_proposal_artifact(name, payload):
