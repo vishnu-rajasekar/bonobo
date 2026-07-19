@@ -1,4 +1,5 @@
 import json
+import hashlib
 import runpy
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from morph_engine.vector_gs_kernel_v1.rules import RULE_FAMILIES
 from morph_engine.vector_gs_kernel_v1.rules import rule_family
 from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
 from morph_engine.vector_gs_kernel_v1 import NeutralProposalPolicy
+from morph_engine.vector_gs_kernel_v1.metrics import compute_kernel_metrics
 
 
 ACTION_PROPOSAL_ARTIFACT_DIR = (
@@ -412,6 +414,72 @@ def test_run_kernel_episode_is_reproducible_for_same_seed():
     assert episode_a["final_metrics"] == episode_b["final_metrics"]
     assert episode_a["assembly"].to_data() == episode_b["assembly"].to_data()
     assert episode_a["termination_reason"] == episode_b["termination_reason"]
+
+
+def test_topology_signature_is_invariant_to_node_relabeling():
+    episode = run_kernel_episode(seed=7, max_steps=12, policy_id="proposal_instance_uniform_v1")
+    relabeled = episode["assembly"].clone()
+    mapping = {node.node_id: "renamed-" + str(index)
+               for index, node in enumerate(reversed(relabeled.nodes))}
+    for node in relabeled.nodes:
+        node.node_id = mapping[node.node_id]
+    for member in relabeled.members:
+        member.start_node = mapping[member.start_node]
+        member.end_node = mapping[member.end_node]
+    assert (compute_kernel_metrics(episode["assembly"], episode["trace"])["topology_signature"] ==
+            compute_kernel_metrics(relabeled, episode["trace"])["topology_signature"])
+
+
+def test_phase_05_reference_batch_has_paired_complete_frozen_evidence():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_neutral_prior_v1"
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    assert manifest["phase_id"] == "phase-05"
+    assert manifest["seeds"] == list(range(100))
+    assert len(manifest["policy_ids"]) == 4
+    assert manifest["matched_seeds"] is True
+    assert manifest["determinism_passed"] is True
+    assert len(manifest["run_files"]) == 400
+    assert all(not item["triggered"] for item in manifest["stop_conditions"])
+    for item in manifest["run_files"] + manifest["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_neutral_prior_v1/", 1)[1]
+        assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
+    summary = json.loads((root / "four-policy-aggregate-summary.json").read_text())
+    assert summary["valid_non_isomorphic_topology_count"] >= 2
+    paired = json.loads((root / "paired-statistical-comparison.json").read_text())
+    assert paired["comparisons"]
+    assert all(row["paired_seed_count"] == 100 for row in paired["comparisons"])
+    metrics = {row["metric"] for row in paired["comparisons"]}
+    assert {
+        "completion", "equilibrium_valid", "geometry_valid", "support_connected",
+        "proposal_count", "effective_branching", "depth", "closure_occurred",
+        "closure_timing_step_or_censored_13", "front_trajectory_area",
+        "maximum_front_count", "final_front_count", "topology_signature",
+        "rule_sequence_signature", "degree_distribution_mean", "total_member_length",
+        "maximum_member_length", "member_length_distribution_standard_deviation",
+        "support_path_count", "crossing_count", "valence_mean",
+        "angle_distribution_mean_degrees", "termination_reason",
+        "entropy_class_count_convergence", "entropy_class_count_stagnation",
+        "entropy_class_count_divergence", "rule_family_count_CreateNode",
+        "rule_family_count_CloseStructure",
+    } <= metrics
+    assert all("confidence_interval_95" in row for row in paired["comparisons"])
+    assert all("cohen_dz" in row or "effect_size" in row for row in paired["comparisons"])
+    assert summary["completion_and_closure_failures"]["no_valid_closure_counts"]
+    assert summary["negative_or_null_results"]
+    assert summary["limitations"]
+    assert "no winner" in summary["conclusion"]
+    records = json.loads((root / "per-run-records.json").read_text())
+    observed_nontrivial_branching = False
+    for record in records:
+        decisions = [step["policy_decision"] for step in record["trace"]
+                     if step.get("proposal") is not None and "policy_decision" in step]
+        counts = [decision["feasible_proposal_count"] for decision in decisions]
+        assert counts
+        assert all(count > 0 for count in counts)
+        assert record["proposal_count"] == sum(counts)
+        assert record["effective_branching"] == pytest.approx(sum(counts) / len(counts))
+        observed_nontrivial_branching |= any(count > 1 for count in counts)
+    assert observed_nontrivial_branching
 
 
 def test_export_run_writes_enriched_kernel_payload(tmp_path):

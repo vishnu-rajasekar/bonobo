@@ -1,5 +1,6 @@
 import argparse
 import json
+import subprocess
 import sys
 from fnmatch import fnmatch
 from math import cos
@@ -597,8 +598,18 @@ def main(argv=None):
         action="store_true",
         help="Print the resolved run directories without opening the GUI.",
     )
+    parser.add_argument(
+        "--render-neutral-prior",
+        action="store_true",
+        help="Noninteractively regenerate the deterministic Phase 5 publication figures.",
+    )
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
+    if args.render_neutral_prior:
+        return subprocess.run([
+            sys.executable, str(repo_root / "scripts" / "run_vector_gs_kernel_v1.py"),
+            "--generate-neutral-prior-experiment",
+        ], cwd=repo_root).returncode
     run_dirs = _load_kernel_runs(
         repo_root,
         runs_dir=args.runs_dir,
