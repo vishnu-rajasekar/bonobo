@@ -1,4 +1,6 @@
 from collections import Counter
+from math import atan2
+from math import pi
 
 from .geometry import distance
 from .geometry import inside_rect
@@ -505,6 +507,41 @@ def compute_kernel_metrics(assembly, trace=None):
     else:
         front_trajectory = [len(assembly.active_nodes())]
 
+    adjacency = _adjacency(assembly)
+    nodes_by_id = {node.node_id: node for node in assembly.nodes}
+    for member in assembly.members:
+        adjacency[member.start_node].add(member.end_node)
+        adjacency[member.end_node].add(member.start_node)
+    colors = {node_id: str(len(neighbors)) for node_id, neighbors in adjacency.items()}
+    for _ in range(len(adjacency)):
+        keys = {
+            node_id: (colors[node_id], tuple(sorted(colors[item] for item in neighbors)))
+            for node_id, neighbors in adjacency.items()
+        }
+        palette = {key: str(index) for index, key in enumerate(sorted(set(keys.values())))}
+        refined = {node_id: palette[key] for node_id, key in keys.items()}
+        if refined == colors:
+            break
+        colors = refined
+    topology_signature = "|".join(sorted(
+        "{}-{}".format(*sorted((colors[member.start_node], colors[member.end_node])))
+        for member in assembly.members
+    )) + ";" + ",".join(sorted(colors.values()))
+    rule_sequence = [step.get("rule") for step in trace]
+    policy_decisions = [step["policy_decision"] for step in selected if "policy_decision" in step]
+    proposal_counts = [int(decision["feasible_proposal_count"]) for decision in policy_decisions]
+    angles = []
+    for node_id, neighbors in adjacency.items():
+        origin = nodes_by_id[node_id].coordinate
+        directions = []
+        for other_id in neighbors:
+            point = nodes_by_id[other_id].coordinate
+            directions.append(atan2(point[1] - origin[1], point[0] - origin[0]))
+        for index, first in enumerate(directions):
+            for second in directions[index + 1:]:
+                delta = abs(first - second)
+                angles.append(min(delta, 2.0 * pi - delta) * 180.0 / pi)
+
     return {
         "accepted_step_count": len(trace),
         "final_state": assembly.state,
@@ -532,4 +569,16 @@ def compute_kernel_metrics(assembly, trace=None):
         "entropy_trajectory": front_trajectory,
         "maximum_front_count": max(front_trajectory),
         "final_front_count": front_trajectory[-1],
+        "topology_signature": topology_signature,
+        "rule_sequence_signature": "|".join(str(item) for item in rule_sequence),
+        "degree_distribution": dict(sorted(Counter(len(value) for value in adjacency.values()).items())),
+        "member_length_distribution": sorted(float(value) for value in member_lengths),
+        "maximum_member_length": max(member_lengths) if member_lengths else 0.0,
+        "angle_distribution_degrees": sorted(angles),
+        "crossing_count": len(validity.get("member_intersections", [])),
+        "proposal_count": sum(proposal_counts),
+        "effective_branching": (sum(proposal_counts) / float(len(proposal_counts))) if proposal_counts else 0.0,
+        "depth": len(trace),
+        "closure_timing": assembly.metadata.get("closure_started_at_step"),
+        "front_trajectory": front_trajectory,
     }

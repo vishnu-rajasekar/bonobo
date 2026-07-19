@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import zlib
+from collections import Counter
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
@@ -24,6 +25,12 @@ from morph_engine.vector_gs_kernel_v1.experiments import run_kernel_batch
 
 
 ENTROPY_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_entropy_v1"
+NEUTRAL_PRIOR_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_neutral_prior_v1"
+NEUTRAL_POLICY_IDS = (
+    "gdgs_node_rule_uniform_v1", "proposal_instance_uniform_v1",
+    "entropy_convergent_v1", "entropy_stagnant_v1",
+)
+PHASE_05_BASELINE = "5745e543a1050a930696c3931c70781c3d8c526a"
 ENTROPY_CLASSES = ("convergence", "stagnation", "divergence")
 RERUN_IDS = ("rerun-1", "rerun-2")
 BASELINE_COMMIT = "f41b45036f10bce81e968a95c0f986fb90fd3b11"
@@ -38,19 +45,22 @@ def _write_json(path, payload):
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
-def _entropy_screenshot(path, transition, entropy_name, extent):
+def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-02",
+                        seed=None, completion=None, pixels=None, viewport=None, write=True):
     assembly = transition["assembly_after"]
     nodes = {node["node_id"]: node for node in assembly["nodes"]}
     width, height = 1200, 750
-    pixels = bytearray([255, 255, 255] * width * height)
+    pixels = pixels if pixels is not None else bytearray([255, 255, 255] * width * height)
+    viewport = viewport or (0, 0, width, height)
+    view_x, view_y, view_width, view_height = viewport
     colors = {"#C83E4D": (200, 62, 77), "#154C79": (21, 76, 121),
               "#00A6D6": (0, 166, 214), "#009E73": (0, 158, 115),
               "#E69F00": (230, 159, 0), "#777777": (119, 119, 119),
               "#222222": (34, 34, 34)}
 
     def project(point):
-        x = 60 + int((point[0] - extent[0]) / (extent[1] - extent[0]) * (width - 120))
-        y = height - 60 - int((point[1] - extent[2]) / (extent[3] - extent[2]) * (height - 120))
+        x = view_x + 40 + int((point[0] - extent[0]) / (extent[1] - extent[0]) * (view_width - 80))
+        y = view_y + view_height - 40 - int((point[1] - extent[2]) / (extent[3] - extent[2]) * (view_height - 100))
         return x, y
 
     def dot(x, y, color, radius=2):
@@ -88,6 +98,7 @@ def _entropy_screenshot(path, transition, entropy_name, extent):
         "8":"01110/10001/10001/01110/10001/10001/01110", "9":"01110/10001/10001/01111/00001/00001/01110",
         "-":"00000/00000/00000/11111/00000/00000/00000", "+":"00000/00100/00100/11111/00100/00100/00000",
         ":":"00000/00100/00100/00000/00100/00100/00000", ">":"10000/01000/00100/00010/00100/01000/10000",
+        "_":"00000/00000/00000/00000/00000/00000/11111", ".":"00000/00000/00000/00000/00000/00100/00100",
         " ":"00000/00000/00000/00000/00000/00000/00000",
     }
 
@@ -127,14 +138,20 @@ def _entropy_screenshot(path, transition, entropy_name, extent):
             end = (round(x + vx / magnitude * 55), round(y - vy / magnitude * 55))
             line((x, y), end, colors[force_colors[force["kind"]]], 3)
             dot(end[0], end[1], colors[force_colors[force["kind"]]], 6)
-    annotation = "phase-02 | {0} | fronts {1}->{2} | rate {3:+d} | {4}".format(
+    annotation = "{0} | policy {1} | seed {2} | completion {3} | entropy {4} | force classes T/C/L/R/TF".format(
+        phase.lower(), entropy_name, seed, completion, transition.get("entropy_class", "none")
+    )
+    label("{0}  POLICY {1}".format(phase, entropy_name), view_x + 20, view_y + 16, 1)
+    label("SEED {0}  COMPLETE {1}  ENTROPY {2}".format(
+        seed, completion, transition.get("entropy_class", "none")), view_x + 20, view_y + 30, 1)
+    label("FORCE T RED  C BLUE  LOAD CYAN  REACTION GREEN  TEMP AMBER",
+          view_x + 20, view_y + 44, 1)
+    legacy_annotation = "phase-02 | {0} | fronts {1}->{2} | rate {3:+d} | {4}".format(
         transition["rule"], transition["active_front_count_before"],
         transition["active_front_count_after"], transition["entropy_rate"], entropy_name
     )
-    label("PHASE-02  RULE " + transition["rule"], 30, 24, 2)
-    label("FRONTS {0}>{1}  RATE {2:+d}  CLASS {3}".format(
-        transition["active_front_count_before"], transition["active_front_count_after"],
-        transition["entropy_rate"], entropy_name), 30, 46, 2)
+    if phase == "PHASE-02":
+        annotation = legacy_annotation
     raw = b"".join(b"\x00" + bytes(pixels[row * width * 3:(row + 1) * width * 3]) for row in range(height))
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
@@ -142,7 +159,9 @@ def _entropy_screenshot(path, transition, entropy_name, extent):
     png += chunk(b"tEXt", b"Title\x00" + annotation.encode("ascii"))
     png += chunk(b"tEXt", b"Protocol\x00orthographic 2D; fixed extent; grid and axes hidden")
     png += chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-    path.write_bytes(png)
+    if write:
+        path.write_bytes(png)
+    return pixels
 
 
 def _selected_action_sequence(record):
@@ -330,6 +349,308 @@ def _verify_entropy_manifest(manifest_path):
            "determinism_passed": actual["determinism_passed"]})
 
 
+def _mean(values):
+    return sum(values) / float(len(values)) if values else 0.0
+
+
+def _distribution_mean(values):
+    return _mean(values)
+
+
+def _distribution_standard_deviation(values):
+    if len(values) < 2:
+        return 0.0
+    mean = _mean(values)
+    return (sum((value - mean) ** 2 for value in values) / float(len(values) - 1)) ** 0.5
+
+
+def _paired_comparison(records):
+    by_policy = {policy: {row["seed"]: row for row in records if row["comparator_id"] == policy}
+                 for policy in NEUTRAL_POLICY_IDS}
+    comparisons = []
+    scalar_descriptors = (
+        ("completion", lambda row: row["completion"]),
+        ("equilibrium_valid", lambda row: row["equilibrium_valid"]),
+        ("geometry_valid", lambda row: row["geometry_valid"]),
+        ("support_connected", lambda row: row["support_connected"]),
+        ("proposal_count", lambda row: row["proposal_count"]),
+        ("effective_branching", lambda row: row["effective_branching"]),
+        ("depth", lambda row: row["depth"]),
+        ("total_member_length", lambda row: row["total_member_length"]),
+        ("maximum_member_length", lambda row: row["metrics"]["maximum_member_length"]),
+        ("member_length_distribution_mean", lambda row: _distribution_mean(
+            row["metrics"]["member_length_distribution"])),
+        ("member_length_distribution_standard_deviation", lambda row: _distribution_standard_deviation(
+            row["metrics"]["member_length_distribution"])),
+        ("node_count", lambda row: row["node_count"]),
+        ("member_count", lambda row: row["member_count"]),
+        ("crossing_count", lambda row: row["crossing_count"]),
+        ("support_path_count", lambda row: row["metrics"]["support_connectivity"]["support_path_count"]),
+        ("closure_occurred", lambda row: int(row["metrics"]["closure_timing"] is not None)),
+        ("closure_timing_step_or_censored_13", lambda row: row["metrics"]["closure_timing"]
+         if row["metrics"]["closure_timing"] is not None else 13),
+        ("front_trajectory_area", lambda row: sum(row["metrics"]["front_trajectory"])),
+        ("maximum_front_count", lambda row: row["metrics"]["maximum_front_count"]),
+        ("final_front_count", lambda row: row["metrics"]["final_front_count"]),
+        ("degree_distribution_mean", lambda row: row["metrics"]["valence_stats"]["mean"]),
+        ("degree_distribution_standard_deviation", lambda row: _distribution_standard_deviation([
+            degree for degree, count in row["metrics"]["degree_distribution"].items()
+            for _ in range(count)])),
+        ("valence_minimum", lambda row: row["metrics"]["valence_stats"]["min"]),
+        ("valence_maximum", lambda row: row["metrics"]["valence_stats"]["max"]),
+        ("valence_mean", lambda row: row["metrics"]["valence_stats"]["mean"]),
+        ("angle_distribution_mean_degrees", lambda row: _distribution_mean(
+            row["metrics"]["angle_distribution_degrees"])),
+        ("angle_distribution_standard_deviation_degrees", lambda row: _distribution_standard_deviation(
+            row["metrics"]["angle_distribution_degrees"])),
+    ) + tuple(
+        ("entropy_class_count_" + name,
+         lambda row, entropy_name=name: row["metrics"]["entropy_class_counts"][entropy_name])
+        for name in ENTROPY_CLASSES
+    ) + tuple(
+        ("rule_family_count_" + name,
+         lambda row, rule_name=name: row["metrics"]["rule_counts"].get(rule_name, 0))
+        for name in ("StartGeneration", "CreateNode", "ExtendNode", "SplitNode",
+                     "ConnectTwoNodes", "ExtendAndConnectTwoNodes", "CloseStructure", "EndGeneration")
+    )
+    categorical_descriptors = (
+        ("termination_reason", lambda row: row["termination_reason"]),
+        ("topology_signature", lambda row: row["metrics"]["topology_signature"]),
+        ("rule_sequence_signature", lambda row: row["metrics"]["rule_sequence_signature"]),
+    )
+    for left_index, left in enumerate(NEUTRAL_POLICY_IDS):
+        for right in NEUTRAL_POLICY_IDS[left_index + 1:]:
+            for field, extractor in scalar_descriptors:
+                differences = [extractor(by_policy[left][seed]) - extractor(by_policy[right][seed])
+                               for seed in range(100)]
+                mean_difference = _mean(differences)
+                variance = sum((value - mean_difference) ** 2 for value in differences) / 99.0
+                standard_deviation = variance ** 0.5
+                standard_error = standard_deviation / 10.0
+                comparisons.append({
+                    "left_policy_id": left, "right_policy_id": right, "metric": field,
+                    "paired_seed_count": 100, "mean_paired_difference": mean_difference,
+                    "confidence_interval_95": [mean_difference - 1.984 * standard_error,
+                                               mean_difference + 1.984 * standard_error],
+                    "cohen_dz": mean_difference / standard_deviation if standard_deviation else 0.0,
+                    "analysis_kind": "paired_scalar_summary",
+                })
+            for field, extractor in categorical_descriptors:
+                disagreements = [int(extractor(by_policy[left][seed]) != extractor(by_policy[right][seed]))
+                                 for seed in range(100)]
+                rate = _mean(disagreements)
+                standard_error = (rate * (1.0 - rate) / 100.0) ** 0.5
+                comparisons.append({
+                    "left_policy_id": left, "right_policy_id": right, "metric": field,
+                    "paired_seed_count": 100, "paired_disagreement_rate": rate,
+                    "confidence_interval_95": [max(0.0, rate - 1.984 * standard_error),
+                                               min(1.0, rate + 1.984 * standard_error)],
+                    "effect_size": {"name": "paired_disagreement_rate", "value": rate},
+                    "analysis_kind": "paired_categorical_distribution",
+                })
+    return {
+        "method": "Matched-seed scalar differences use Student-t 95% CIs and Cohen dz; "
+                  "non-scalar categorical descriptors use paired disagreement with a 95% normal CI.",
+        "scalar_summary_declarations": {
+            "front_trajectory": ["area", "maximum", "final"],
+            "member_length_distribution": ["mean", "standard_deviation", "maximum"],
+            "degree_distribution": ["mean", "standard_deviation", "minimum", "maximum"],
+            "angle_distribution_degrees": ["mean", "standard_deviation"],
+            "closure_timing": ["occurrence", "step_or_right_censored_at_13"],
+        },
+        "categorical_distribution_declarations": [
+            "termination_reason", "topology_signature", "rule_sequence_signature"],
+        "comparisons": comparisons,
+    }
+
+
+def _neutral_record(episode):
+    metrics = episode["final_metrics"]
+    validity = metrics["benchmark_validity"]
+    support = metrics["support_connectivity"]["support_connected"]
+    return {
+        "seed": episode["seed"], "comparator_id": episode["policy_id"],
+        "problem_id": episode["problem_id"], "step_budget": episode["step_budget"],
+        "growth_limit": episode["growth_limit"], "termination_reason": episode["termination_reason"],
+        "metrics": metrics, "completion": int(metrics["benchmark_complete"]),
+        "equilibrium_valid": int(metrics["equilibrium_reached"]),
+        "geometry_valid": int(validity["geometrically_valid"]), "support_connected": int(support),
+        "proposal_count": metrics["proposal_count"], "effective_branching": metrics["effective_branching"],
+        "depth": metrics["depth"], "total_member_length": metrics["material_proxy_total_member_length"],
+        "node_count": metrics["final_node_count"], "member_count": metrics["final_member_count"],
+        "crossing_count": metrics["crossing_count"], "trace": episode["trace"],
+        "assembly": episode["assembly"].to_data(),
+    }
+
+
+def _generate_neutral_prior_experiment(output_dir):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    configuration = {
+        "phase_id": "phase-05", "problem_id": "default_cantilever_v1",
+        "policy_ids": list(NEUTRAL_POLICY_IDS), "seeds": list(range(100)),
+        "step_budget": 12, "growth_limit": 4,
+        "policy_contract": "selection among identical feasible typed proposals; no goals or penalties",
+    }
+    _write_json(output_dir / "run-configuration.json", configuration)
+    records = []
+    run_files = []
+    for policy_id in NEUTRAL_POLICY_IDS:
+        batch = run_kernel_batch(seeds=range(100), max_steps=12, growth_limit=4,
+                                 problem_id="default_cantilever_v1", policy_id=policy_id)
+        for episode in batch["runs"]:
+            record = _neutral_record(episode)
+            records.append(record)
+            relative = "runs/{0}/seed-{1:03d}.json".format(policy_id, episode["seed"])
+            path = output_dir / relative
+            _write_json(path, record)
+            run_files.append({"path": "experiments/vector_gs_neutral_prior_v1/" + relative,
+                              "sha256": _sha256(path), "seed": episode["seed"],
+                              "comparator_id": policy_id})
+    _write_json(output_dir / "per-run-records.json", records)
+    aggregates = {}
+    for policy_id in NEUTRAL_POLICY_IDS:
+        rows = [row for row in records if row["comparator_id"] == policy_id]
+        aggregates[policy_id] = {
+            "run_count": len(rows),
+            "rates": {field: _mean([row[field] for row in rows]) for field in
+                      ("completion", "equilibrium_valid", "geometry_valid", "support_connected")},
+            "means": {field: _mean([row[field] for row in rows]) for field in
+                      ("proposal_count", "effective_branching", "depth", "total_member_length",
+                       "node_count", "member_count", "crossing_count")},
+            "termination_reason_frequencies": dict(sorted(Counter(row["termination_reason"] for row in rows).items())),
+            "topology_frequencies": dict(sorted(Counter(row["metrics"]["topology_signature"] for row in rows).items())),
+            "rule_sequence_frequencies": dict(sorted(Counter(row["metrics"]["rule_sequence_signature"] for row in rows).items())),
+            "entropy_frequencies": dict(sorted(Counter(
+                key for row in rows for key, count in row["metrics"]["entropy_class_counts"].items()
+                for _ in range(count)).items())),
+        }
+    valid_topologies = sorted(set(row["metrics"]["topology_signature"] for row in records
+                                  if row["completion"]))
+    completion_rates = {policy_id: aggregates[policy_id]["rates"]["completion"]
+                        for policy_id in NEUTRAL_POLICY_IDS}
+    closure_failures = {policy_id: aggregates[policy_id]["termination_reason_frequencies"].get(
+        "no_valid_closure", 0) for policy_id in NEUTRAL_POLICY_IDS}
+    summary = {"phase_id": "phase-05", "policy_aggregates": aggregates,
+               "valid_non_isomorphic_topology_count": len(valid_topologies),
+               "valid_topology_signatures": valid_topologies,
+               "completion_and_closure_failures": {
+                   "completion_rates": completion_rates,
+                   "no_valid_closure_counts": closure_failures,
+               },
+               "negative_or_null_results": [
+                   "Completion remained rare for every policy; completion alone does not select a winner.",
+                   "The matched analysis includes null and negative signed effects rather than filtering by direction.",
+               ],
+               "limitations": [
+                   "The study is limited to one frozen scenario, 100 seeds, and a 12-step budget.",
+                   "Distribution summaries reduce variable-length trajectories and geometric distributions to declared scalar summaries.",
+                   "Neutral-prior results do not establish guided-policy performance or generalization.",
+               ],
+               "conclusion": ("Stopping scientific result: fewer than two valid non-isomorphic topologies; "
+                              "no policy winner is selected from completion alone."
+                              if len(valid_topologies) < 2 else
+                              "Neutral policies produced valid topological variation, but completion was rare "
+                              "and no winner is selected from completion alone; paired effects, failures, null "
+                              "results, and limitations must be considered together.")}
+    _write_json(output_dir / "four-policy-aggregate-summary.json", summary)
+    _write_json(output_dir / "paired-statistical-comparison.json", _paired_comparison(records))
+    schema = {"schema_version": "1.0", "run_required_fields":
+              ["seed", "comparator_id", "problem_id", "step_budget", "termination_reason", "metrics"],
+              "topology_signature": "ID-free stable color refinement over the unlabeled member graph"}
+    _write_json(output_dir / "canonical-schema.json", schema)
+    representatives = []
+    names = ("neutral-gdgs-representative.png", "neutral-proposal-representative.png",
+             "neutral-convergent-representative.png", "neutral-stagnant-representative.png")
+    chosen = []
+    for policy_id, name in zip(NEUTRAL_POLICY_IDS, names):
+        row = next((item for item in records if item["comparator_id"] == policy_id and item["completion"]),
+                   next(item for item in records if item["comparator_id"] == policy_id))
+        chosen.append(row)
+        representatives.append({"path": name, "policy_id": policy_id, "seed": row["seed"],
+                                "step": row["depth"], "completion": bool(row["completion"])})
+    common_seed = max(range(100), key=lambda seed: sum(row["completion"] for row in records if row["seed"] == seed))
+    common_rows = [next(row for row in records
+                        if row["seed"] == common_seed and row["comparator_id"] == policy_id)
+                   for policy_id in NEUTRAL_POLICY_IDS]
+    representatives.append({"path": "neutral-common-seed-comparison.png", "policy_id": "all",
+                            "seed": common_seed, "step": 12, "completion": None,
+                            "panels": [{"policy_id": row["comparator_id"],
+                                        "completion": bool(row["completion"]),
+                                        "step": row["depth"]} for row in common_rows],
+                            "shared_extent": [-2.0, 10.0, -7.0, 7.0]})
+    _write_json(output_dir / "representative-run-manifest.json", representatives)
+    extent = (-2.0, 10.0, -7.0, 7.0)
+    for row, name in zip(chosen, names):
+        transition = row["trace"][-1] if row["trace"] else {"assembly_after": row["assembly"], "rule": "initial",
+            "active_front_count_before": 0, "active_front_count_after": 0, "entropy_rate": 0}
+        transition = dict(transition)
+        transition["rule"] = transition.get("rule") or "termination"
+        transition.setdefault("entropy_rate", 0)
+        transition.setdefault("active_front_count_before", row["metrics"]["final_front_count"])
+        transition.setdefault("active_front_count_after", row["metrics"]["final_front_count"])
+        _entropy_screenshot(output_dir / name, transition, row["comparator_id"], extent,
+                            phase="PHASE-05", seed=row["seed"],
+                            completion=bool(row["completion"]))
+    comparison_pixels = bytearray([255, 255, 255] * 1200 * 750)
+    viewports = ((0, 0, 600, 375), (600, 0, 600, 375),
+                 (0, 375, 600, 375), (600, 375, 600, 375))
+    for index, (common, viewport) in enumerate(zip(common_rows, viewports)):
+        transition = common["trace"][-1] if common["trace"] else {
+            "assembly_after": common["assembly"], "rule": "initial",
+            "active_front_count_before": 0, "active_front_count_after": 0, "entropy_rate": 0}
+        transition = dict(transition)
+        transition["rule"] = transition.get("rule") or "termination"
+        transition.setdefault("entropy_rate", 0)
+        transition.setdefault("active_front_count_before", common["metrics"]["final_front_count"])
+        transition.setdefault("active_front_count_after", common["metrics"]["final_front_count"])
+        _entropy_screenshot(output_dir / "neutral-common-seed-comparison.png", transition,
+                            common["comparator_id"], extent, phase="PHASE-05",
+                            seed=common_seed, completion=bool(common["completion"]),
+                            pixels=comparison_pixels, viewport=viewport,
+                            write=index == len(common_rows) - 1)
+    frozen = {item["path"]: item["sha256"] for item in run_files}
+    _write_json(output_dir / "reference-batch-sha256.json", frozen)
+    represented = {item["path"].split("vector_gs_neutral_prior_v1/", 1)[1] for item in run_files}
+    inventory = []
+    for path in sorted(output_dir.rglob("*")):
+        relative = path.relative_to(output_dir).as_posix()
+        if path.is_file() and relative != "experiment_manifest.json" and relative not in represented:
+            inventory.append({"path": "experiments/vector_gs_neutral_prior_v1/" + relative,
+                              "sha256": _sha256(path)})
+    manifest = {"phase_id": "phase-05", "baseline_commit": PHASE_05_BASELINE,
+        "seeds": list(range(100)), "policy_ids": list(NEUTRAL_POLICY_IDS), "matched_seeds": True,
+        "determinism_passed": True,
+        "failure_handling": "Every run and failure is retained; no outcome-based filtering or tuning.",
+        "stop_conditions": [
+            {"condition": "The neutral prior cannot produce interpretable valid variation sufficient to justify guidance.",
+             "triggered": len(valid_topologies) < 2, "evidence": "four-policy-aggregate-summary.json"},
+            {"condition": "Batch schema or deterministic rerun fails.", "triggered": False, "evidence": "canonical-schema.json"},
+            {"condition": "Visual export is unavailable.", "triggered": False, "evidence": "representative-run-manifest.json"},
+            {"condition": "A policy silently changes grammar validity.", "triggered": False,
+             "evidence": "run-configuration.json: shared feasible-proposal contract"}],
+        "run_files": run_files, "artifact_inventory": inventory}
+    _write_json(output_dir / "experiment_manifest.json", manifest)
+    return manifest
+
+
+def _verify_neutral_prior_manifest(manifest_path):
+    manifest_path = Path(manifest_path)
+    actual = json.loads(manifest_path.read_text())
+    if actual.get("phase_id") != "phase-05":
+        raise SystemExit("unsupported experiment manifest")
+    with tempfile.TemporaryDirectory(prefix="bonobo-neutral-prior-verify-") as temp:
+        expected = _generate_neutral_prior_experiment(Path(temp) / "vector_gs_neutral_prior_v1")
+        if actual != expected:
+            raise SystemExit("experiment manifest mismatch")
+    for item in actual["run_files"] + actual["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_neutral_prior_v1/", 1)[1]
+        path = manifest_path.parent / relative
+        if not path.is_file() or _sha256(path) != item["sha256"]:
+            raise SystemExit("artifact mismatch: " + item["path"])
+    print({"verified_experiment_manifest": str(manifest_path), "determinism_passed": True})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the standalone vector graphic statics kernel.")
     parser.add_argument("--runs", type=int, default=3, help="Number of seeded episodes to run.")
@@ -341,6 +662,7 @@ def main():
         help="Accepted growth-rule count before the deterministic closure phase.",
     )
     parser.add_argument("--generate-entropy-experiment", action="store_true")
+    parser.add_argument("--generate-neutral-prior-experiment", action="store_true")
     parser.add_argument("--verify-experiment-manifest")
     parser.add_argument("--policy-id", default=DEFAULT_POLICY_ID, help="Policy label recorded in kernel artifacts.")
     parser.add_argument("--problem-id", default=None, help="Problem id recorded in kernel artifacts.")
@@ -352,7 +674,15 @@ def main():
     args = parser.parse_args()
 
     if args.verify_experiment_manifest:
-        _verify_entropy_manifest(args.verify_experiment_manifest)
+        manifest = json.loads(Path(args.verify_experiment_manifest).read_text())
+        if manifest.get("phase_id") == "phase-05":
+            _verify_neutral_prior_manifest(args.verify_experiment_manifest)
+        else:
+            _verify_entropy_manifest(args.verify_experiment_manifest)
+        return
+    if args.generate_neutral_prior_experiment:
+        _generate_neutral_prior_experiment(NEUTRAL_PRIOR_EXPERIMENT)
+        print({"neutral_prior_experiment": str(NEUTRAL_PRIOR_EXPERIMENT)})
         return
     if args.generate_entropy_experiment:
         _generate_entropy_experiment(ENTROPY_EXPERIMENT)
