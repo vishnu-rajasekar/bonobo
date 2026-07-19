@@ -4,6 +4,12 @@ from .engine import GDGS_NODE_RULE_UNIFORM_POLICY_ID
 from .engine import PROPOSAL_INSTANCE_UNIFORM_POLICY_ID
 from .engine import ENTROPY_CONVERGENT_POLICY_ID
 from .engine import ENTROPY_STAGNANT_POLICY_ID
+from .guidance import GoalModule
+from .guidance import GuidanceEngine
+from .guidance import HARD_CONSTRAINT_MASK
+from .guidance import GREEDY_SCORE
+from .guidance import WEIGHTED_STOCHASTIC_SCORE
+from .guidance import LEXICOGRAPHIC
 from .model import Assembly
 from .model import Force
 from .model import ForceDirection
@@ -21,6 +27,12 @@ from .scenarios import ReactionAngleConfiguration
 __all__ = [
     "Assembly",
     "ActionProposal",
+    "GoalModule",
+    "GuidanceEngine",
+    "HARD_CONSTRAINT_MASK",
+    "GREEDY_SCORE",
+    "WEIGHTED_STOCHASTIC_SCORE",
+    "LEXICOGRAPHIC",
     "Force",
     "ForceDirection",
     "ForceKind",
