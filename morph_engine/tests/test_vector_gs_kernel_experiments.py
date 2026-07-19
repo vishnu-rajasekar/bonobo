@@ -643,3 +643,101 @@ def test_diversity_episode_records_scenario_identity_and_is_deterministic():
     assert first["scenario_name"] == "michell_diversity_cantilever_v1"
     assert first["trace"] == second["trace"]
     assert first["assembly"].to_data() == second["assembly"].to_data()
+def test_phase_six_guidance_artifacts_are_complete_and_explicit():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_guidance_engine_v1"
+    expected = {
+        "guidance-goal-module-api.json",
+        "strategy-decision-traces.json",
+        "mutation-audit.json",
+        "neutral-equivalence.json",
+        "relabel-invariance.json",
+    }
+    assert {path.name for path in root.glob("*.json")} == expected
+    payloads = {name: json.loads((root / name).read_text()) for name in expected}
+    assert all(payload["phase_id"] == "phase-06" for payload in payloads.values())
+    assert payloads["guidance-goal-module-api.json"]["mutation_free"] is True
+    traces = payloads["strategy-decision-traces.json"]
+    assert {item["strategy"] for item in traces["strategies"]} == {
+        "hard_constraint_mask", "greedy_score", "weighted_stochastic_score", "lexicographic"
+    }
+    assert all(item["input"] == "feasible_only" for item in traces["strategies"])
+    assert traces["trace_schema"]["proposal_level"] is True
+    assert traces["trace_schema"]["selected_proposal_recorded"] is True
+    expected_result_fields = {
+        "value_before",
+        "predicted_value_after",
+        "delta",
+        "violation",
+        "explanation",
+    }
+    assert set(traces["trace_schema"]["evaluation_result_fields"]) == expected_result_fields
+    for strategy_trace in traces["strategies"]:
+        assert strategy_trace["selected_proposal_id"]
+        assert strategy_trace["proposal_evaluations"]
+        for proposal_record in strategy_trace["proposal_evaluations"]:
+            assert proposal_record["proposal_id"]
+            assert proposal_record["evaluations"]
+            for result in proposal_record["evaluations"].values():
+                assert set(result) == expected_result_fields
+                assert isinstance(result["violation"], bool)
+                assert result["explanation"]
+    mutation_audit = payloads["mutation-audit.json"]
+    assert mutation_audit["callback_isolation"] == "deepcopy_per_callback"
+    assert mutation_audit["adversarial_mutation_attempted"] is True
+    assert mutation_audit["serialized_state_unchanged"] is True
+    assert mutation_audit["canonical_graph_unchanged"] is True
+    assert mutation_audit["proposal_set_unchanged"] is True
+    assert mutation_audit["rng_state_unchanged"] is True
+    assert mutation_audit["evaluation_results_traceable"] is True
+    assert payloads["neutral-equivalence.json"]["selected_proposal_equal"] is True
+    assert "rng_state_equal" not in payloads["neutral-equivalence.json"]
+    assert payloads["relabel-invariance.json"]["node_identifiers_consumed"] is False
+
+
+def test_phase_six_neutral_traces_match_all_phase_five_reference_runs():
+    experiment_root = Path(__file__).resolve().parents[2] / "experiments"
+    phase_five_root = experiment_root / "vector_gs_neutral_prior_v1"
+    phase_six_root = experiment_root / "vector_gs_guidance_engine_v1"
+    reference_records = json.loads(
+        (phase_five_root / "per-run-records.json").read_text()
+    )
+    mismatches = []
+    for reference in reference_records:
+        current = run_kernel_episode(
+            seed=reference["seed"],
+            max_steps=reference["step_budget"],
+            policy_id=reference["comparator_id"],
+        )
+        if current["trace"] != reference["trace"]:
+            mismatches.append(
+                {
+                    "seed": reference["seed"],
+                    "policy_id": reference["comparator_id"],
+                }
+            )
+
+    policy_ids = sorted(
+        {record["comparator_id"] for record in reference_records}
+    )
+    seeds = sorted({record["seed"] for record in reference_records})
+    payload = {
+        "phase_id": "phase-06",
+        "reference_phase": "phase-05",
+        "reference_run_count": len(reference_records),
+        "policy_ids": policy_ids,
+        "seeds": seeds,
+        "trace_comparison": "exact serialized trace equality",
+        "selected_proposal_equal": not mismatches,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+        "all_traces_equal": not mismatches,
+    }
+    phase_six_root.mkdir(parents=True, exist_ok=True)
+    (phase_six_root / "neutral-equivalence.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    )
+
+    assert len(reference_records) == 400
+    assert len(policy_ids) == 4
+    assert len(seeds) == 100
+    assert not mismatches

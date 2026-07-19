@@ -930,6 +930,235 @@ def test_kernel_policy_controls_proposal_selection_mode():
     assert uniform_pick.rule_name == "LightRule"
 
 
+def test_guidance_strategies_use_only_feasible_proposals_and_explain_decisions():
+    from morph_engine.vector_gs_kernel_v1.guidance import GoalModule, GuidanceEngine
+    from morph_engine.vector_gs_kernel_v1.guidance import GUIDANCE_STRATEGIES
+
+    class DeclaredEntropyGoal(GoalModule):
+        goal_id = "synthetic_declared_entropy"
+
+        def evaluate_state(self, state):
+            return {"value_before": 0.0, "predicted_value_after": 0.0, "delta": 0.0,
+                    "violation": False, "explanation": "synthetic state baseline"}
+
+        def evaluate_proposal(self, state, proposal):
+            delta = -float(proposal.entropy_rate)
+            return {"value_before": 0.0, "predicted_value_after": delta, "delta": delta,
+                    "violation": False, "explanation": "uses declared entropy only"}
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    proposals, rejected = VectorGSKernelV1(seed=7).enumerate_action_proposals(assembly)
+    assert rejected
+    decision_traces = []
+    for strategy in sorted(GUIDANCE_STRATEGIES):
+        engine = GuidanceEngine([DeclaredEntropyGoal()], strategy=strategy)
+        selected = engine.select(assembly, proposals, __import__("random").Random(3))
+        assert selected in proposals
+        assert selected not in rejected
+        assert engine.last_trace["feasible_proposal_count"] == len(proposals)
+        assert engine.last_trace["basis"]
+        assert engine.last_trace["selected_proposal_id"] == selected.proposal_id
+        for proposal_record in engine.last_trace["proposal_evaluations"]:
+            assert proposal_record["proposal_id"]
+            assert proposal_record["evaluations"]
+            for result in proposal_record["evaluations"].values():
+                assert set(result) == {
+                    "value_before",
+                    "predicted_value_after",
+                    "delta",
+                    "violation",
+                    "explanation",
+                }
+                assert result["explanation"]
+        decision_traces.append(
+            {
+                "strategy": strategy,
+                "input": "feasible_only",
+                **engine.last_trace,
+            }
+        )
+
+    artifact_root = (
+        __import__("pathlib").Path(__file__).resolve().parents[2]
+        / "experiments"
+        / "vector_gs_guidance_engine_v1"
+    )
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    (artifact_root / "strategy-decision-traces.json").write_text(
+        json.dumps(
+            {
+                "phase_id": "phase-06",
+                "trace_schema": {
+                    "evaluation_result_fields": [
+                        "value_before",
+                        "predicted_value_after",
+                        "delta",
+                        "violation",
+                        "explanation",
+                    ],
+                    "proposal_level": True,
+                    "selected_proposal_recorded": True,
+                },
+                "strategies": decision_traces,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
+def test_goal_evaluation_is_mutation_free_and_rejects_invalid_policy_input():
+    from morph_engine.vector_gs_kernel_v1.guidance import GoalModule, GuidanceEngine
+
+    class AuditGoal(GoalModule):
+        goal_id = "synthetic_audit"
+
+        def evaluate_state(self, state):
+            return {"value_before": 1, "predicted_value_after": 1, "delta": 0,
+                    "violation": False, "explanation": "state inspected"}
+
+        def evaluate_proposal(self, state, proposal):
+            return {"value_before": proposal.front_count_before,
+                    "predicted_value_after": proposal.predicted_front_count_after,
+                    "delta": proposal.entropy_rate, "violation": False,
+                    "explanation": "declared normalized front-count change"}
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    kernel = VectorGSKernelV1(seed=7)
+    proposals, rejected = kernel.enumerate_action_proposals(assembly)
+    state_before = assembly.to_data()
+    proposal_before = [item.to_data() for item in proposals]
+    rng = __import__("random").Random(11)
+    rng_before = rng.getstate()
+    engine = GuidanceEngine([AuditGoal()])
+    first = engine.evaluate(assembly, proposals, rng)
+    second = engine.evaluate(assembly, proposals, rng)
+    assert first == second
+    assert assembly.to_data() == state_before
+    assert [item.to_data() for item in proposals] == proposal_before
+    assert rng.getstate() == rng_before
+    with pytest.raises(ValueError, match="only feasible"):
+        engine.evaluate(assembly, proposals + rejected[:1], rng)
+
+
+def test_goal_callbacks_are_isolated_from_canonical_inputs():
+    from morph_engine.vector_gs_kernel_v1.guidance import GoalModule, GuidanceEngine
+
+    class AdversarialGoal(GoalModule):
+        goal_id = "adversarial_mutator"
+
+        def evaluate_state(self, state):
+            state.metadata["adversarial_mutation"] = True
+            state.nodes.clear()
+            return {
+                "value_before": 0,
+                "predicted_value_after": 0,
+                "delta": 0,
+                "violation": False,
+                "explanation": "mutation attempted only on isolated state",
+            }
+
+        def evaluate_proposal(self, state, proposal):
+            state.members.clear()
+            proposal.parameters["adversarial_mutation"] = True
+            proposal.target_nodes.clear()
+            return {
+                "value_before": 0,
+                "predicted_value_after": 1,
+                "delta": 1,
+                "violation": False,
+                "explanation": "mutation attempted only on isolated proposal",
+            }
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    proposals, _ = VectorGSKernelV1(seed=7).enumerate_action_proposals(assembly)
+    state_before = assembly.to_data()
+    graph_before = {
+        "nodes": [node.to_data() for node in assembly.nodes],
+        "members": [member.to_data() for member in assembly.members],
+    }
+    proposals_before = [proposal.to_data() for proposal in proposals]
+    rng = __import__("random").Random(23)
+    rng_before = rng.getstate()
+
+    state_results, proposal_results = GuidanceEngine(
+        [AdversarialGoal()]
+    ).evaluate(assembly, proposals, rng)
+
+    assert assembly.to_data() == state_before
+    assert {
+        "nodes": [node.to_data() for node in assembly.nodes],
+        "members": [member.to_data() for member in assembly.members],
+    } == graph_before
+    assert [proposal.to_data() for proposal in proposals] == proposals_before
+    assert rng.getstate() == rng_before
+    assert state_results["adversarial_mutator"]["explanation"]
+    assert all(
+        item["evaluations"]["adversarial_mutator"]["explanation"]
+        for item in proposal_results
+    )
+
+    artifact_root = (
+        __import__("pathlib").Path(__file__).resolve().parents[2]
+        / "experiments"
+        / "vector_gs_guidance_engine_v1"
+    )
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    (artifact_root / "mutation-audit.json").write_text(
+        json.dumps(
+            {
+                "phase_id": "phase-06",
+                "callback_isolation": "deepcopy_per_callback",
+                "adversarial_mutation_attempted": True,
+                "serialized_state_unchanged": True,
+                "canonical_graph_unchanged": True,
+                "proposal_set_unchanged": True,
+                "rng_state_unchanged": True,
+                "evaluation_results_traceable": True,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
+def test_neutral_guidance_delegates_exactly_to_phase_five_policy():
+    from morph_engine.vector_gs_kernel_v1.guidance import GuidanceEngine
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    kernel_a = VectorGSKernelV1(seed=13, policy_id="proposal_instance_uniform_v1")
+    kernel_b = VectorGSKernelV1(seed=13, policy_id="proposal_instance_uniform_v1")
+    proposals_a, _ = kernel_a.enumerate_action_proposals(assembly)
+    proposals_b, _ = kernel_b.enumerate_action_proposals(assembly)
+    expected = kernel_a.policy.select(None, proposals_a, kernel_a.rng)
+    actual = GuidanceEngine().select(None, proposals_b, kernel_b.rng, kernel_b.policy)
+    assert actual.to_data() == expected.to_data()
+    assert kernel_a.rng.getstate() == kernel_b.rng.getstate()
+
+
+def test_goal_free_guidance_is_relabel_invariant_modulo_declared_order_ties():
+    from morph_engine.vector_gs_kernel_v1.guidance import GuidanceEngine
+    from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
+
+    proposals = [
+        ActionProposal("opaque-a", "creation", "CreateNode", ["node-a"], {}, "grow", validity=True),
+        ActionProposal("opaque-b", "creation", "CreateNode", ["node-b"], {}, "grow", validity=True),
+    ]
+    relabeled = [
+        ActionProposal("opaque-x", "creation", "CreateNode", ["17"], {}, "grow", validity=True),
+        ActionProposal("opaque-y", "creation", "CreateNode", ["3"], {}, "grow", validity=True),
+    ]
+    first = GuidanceEngine().select({}, proposals, __import__("random").Random(0))
+    second = GuidanceEngine().select({}, relabeled, __import__("random").Random(0))
+    assert (first.rule_family, first.rule_name) == (second.rule_family, second.rule_name)
+
+
 def test_typed_proposal_enumeration_is_complete_and_mutation_free():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO
