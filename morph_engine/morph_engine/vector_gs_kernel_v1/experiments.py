@@ -4,10 +4,90 @@ from collections import Counter
 from .engine import GDGS_NODE_RULE_UNIFORM_POLICY_ID
 from .engine import VectorGSKernelV1
 from .metrics import compute_kernel_metrics
+from .guidance import GREEDY_SCORE
+from .guidance import HARD_CONSTRAINT_MASK
+from .guidance import WEIGHTED_STOCHASTIC_SCORE
+from .guidance import GuidanceEngine
+from .guidance import MemberLengthGoal
 from .scenarios import make_default_cantilever_scenario
 
 
 DEFAULT_POLICY_ID = GDGS_NODE_RULE_UNIFORM_POLICY_ID
+
+MEMBER_LENGTH_STRATEGIES = (
+    "neutral", "hard_mask", "soft_greedy", "soft_stochastic",
+)
+
+
+class _MemberLengthPolicy:
+    def __init__(self, assembly, neutral_policy, strategy_id, maximum_length):
+        self.assembly = assembly
+        self.neutral_policy = neutral_policy
+        self.strategy_id = strategy_id
+        if strategy_id == "neutral":
+            self.engine = GuidanceEngine()
+        elif strategy_id == "hard_mask":
+            self.engine = GuidanceEngine(
+                [MemberLengthGoal(maximum_length, hard=True)], HARD_CONSTRAINT_MASK
+            )
+        elif strategy_id == "soft_greedy":
+            self.engine = GuidanceEngine(
+                [MemberLengthGoal(maximum_length)], GREEDY_SCORE
+            )
+        elif strategy_id == "soft_stochastic":
+            self.engine = GuidanceEngine(
+                [MemberLengthGoal(maximum_length)], WEIGHTED_STOCHASTIC_SCORE
+            )
+        else:
+            raise ValueError("unsupported member-length strategy: {0}".format(strategy_id))
+
+    def select(self, state, feasible_proposals, rng):
+        if self.strategy_id == "neutral":
+            selected = self.neutral_policy.select(state, feasible_proposals, rng)
+            self.last_explanation = deepcopy(self.neutral_policy.last_explanation)
+            return selected
+        selected = self.engine.select(self.assembly, feasible_proposals, rng)
+        self.last_explanation = {
+            "policy_id": "member_length_{0}_v1".format(self.strategy_id),
+            **deepcopy(self.engine.last_trace),
+        }
+        return selected
+
+
+def run_member_length_episode(*, seed, strategy_id, maximum_length, max_steps=12,
+                              scenario_builder=None, problem_id=None,
+                              growth_limit=None, rule_parameter_configuration=None,
+                              rules=None):
+    scenario_builder = scenario_builder or make_default_cantilever_scenario
+    assembly = scenario_builder()
+    kernel = VectorGSKernelV1(
+        seed=int(seed), policy_id=DEFAULT_POLICY_ID, growth_limit=growth_limit,
+        rule_parameter_configuration=rule_parameter_configuration,
+        rules=rules,
+    )
+    kernel.policy = _MemberLengthPolicy(
+        assembly, kernel.policy, strategy_id, maximum_length
+    )
+    final_assembly, trace = kernel.run(assembly, max_steps=int(max_steps))
+    metrics = compute_kernel_metrics(final_assembly, trace=trace)
+    lengths = metrics["member_length_distribution"]
+    normalized = [value / float(maximum_length) for value in lengths]
+    metrics.update({
+        "maximum_length": float(maximum_length),
+        "normalized_member_length_distribution": normalized,
+        "member_length_violation_count": sum(value > 1.0 for value in normalized),
+        "member_length_violation_rate": (
+            sum(value > 1.0 for value in normalized) / float(len(normalized))
+            if normalized else 0.0
+        ),
+        "member_length_soft_penalty": sum(max(0.0, value - 1.0) ** 2 for value in normalized),
+    })
+    return {
+        "problem_id": problem_id or assembly.metadata.get("problem_id", "kernel_scenario"),
+        "comparator_id": strategy_id, "seed": int(seed), "step_budget": int(max_steps),
+        "termination_reason": final_assembly.metadata.get("termination_reason"),
+        "assembly": final_assembly, "trace": list(trace), "metrics": metrics,
+    }
 
 
 def run_kernel_episode(

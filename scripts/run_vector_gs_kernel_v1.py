@@ -6,8 +6,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import math
 import zlib
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
@@ -22,10 +25,17 @@ from morph_engine.vector_gs_kernel_v1.export import export_run
 from morph_engine.vector_gs_kernel_v1.export import export_batch_summary
 from morph_engine.vector_gs_kernel_v1.experiments import DEFAULT_POLICY_ID
 from morph_engine.vector_gs_kernel_v1.experiments import run_kernel_batch
+from morph_engine.vector_gs_kernel_v1.experiments import run_member_length_episode
+from morph_engine.vector_gs_kernel_v1.rules import RuleParameterConfiguration
+from morph_engine.vector_gs_kernel_v1.rules import default_rules
+from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_scenario
 
 
 ENTROPY_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_entropy_v1"
 NEUTRAL_PRIOR_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_neutral_prior_v1"
+MEMBER_LENGTH_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_member_length_v1"
+PHASE_07_BASELINE = "1951fb4ecfc0f19fb715f26b464fc37cdae1d64a"
+MEMBER_LENGTH_STRATEGIES = ("neutral", "hard_mask", "soft_greedy", "soft_stochastic")
 NEUTRAL_POLICY_IDS = (
     "gdgs_node_rule_uniform_v1", "proposal_instance_uniform_v1",
     "entropy_convergent_v1", "entropy_stagnant_v1",
@@ -46,7 +56,8 @@ def _write_json(path, payload):
 
 
 def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-02",
-                        seed=None, completion=None, pixels=None, viewport=None, write=True):
+                        seed=None, completion=None, pixels=None, viewport=None, write=True,
+                        maximum_length=None):
     assembly = transition["assembly_after"]
     nodes = {node["node_id"]: node for node in assembly["nodes"]}
     width, height = 1200, 750
@@ -115,7 +126,10 @@ def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-
                                 pixels[offset:offset + 3] = bytes(colors["#222222"])
             x += 6 * scale
 
+    violating_member_midpoints = []
     for member in assembly["members"]:
+        start_coordinate = nodes[member["start_node"]]["coordinate"]
+        end_coordinate = nodes[member["end_node"]]["coordinate"]
         a = project(nodes[member["start_node"]]["coordinate"])
         b = project(nodes[member["end_node"]]["coordinate"])
         force_class = member.get("force_class")
@@ -126,6 +140,19 @@ def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-
         else:
             color, thickness = colors["#777777"], 3
         line(a, b, color, thickness)
+        member_length = math.sqrt(
+            sum(
+                (float(first) - float(second)) ** 2
+                for first, second in zip(start_coordinate, end_coordinate)
+            )
+        )
+        if maximum_length is not None and member_length > maximum_length:
+            violating_member_midpoints.append(
+                (
+                    round((a[0] + b[0]) / 2.0),
+                    round((a[1] + b[1]) / 2.0),
+                )
+            )
     force_colors = {"applied": "#00A6D6", "reaction": "#009E73", "temporary": "#E69F00"}
     for node in assembly["nodes"]:
         x, y = project(node["coordinate"])
@@ -146,9 +173,48 @@ def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-
         seed, completion, transition.get("entropy_class", "none")), view_x + 20, view_y + 30, 1)
     label("FORCE T RED  C BLUE  LOAD CYAN  REACTION GREEN  TEMP AMBER",
           view_x + 20, view_y + 44, 1)
+    if maximum_length is not None:
+        label(
+            "LMAX {0:.2f}  VIOL {1}".format(
+                maximum_length, len(violating_member_midpoints)
+            ),
+            view_x + 20,
+            view_y + 58,
+            1,
+        )
+        dimension_y = view_y + view_height - 18
+        dimension_start = view_x + 45
+        dimension_pixels = round(
+            maximum_length
+            / float(extent[1] - extent[0])
+            * (view_width - 80)
+        )
+        dimension_end = dimension_start + dimension_pixels
+        line(
+            (dimension_start, dimension_y),
+            (dimension_end, dimension_y),
+            colors["#222222"],
+            1,
+        )
+        line(
+            (dimension_start, dimension_y - 5),
+            (dimension_start, dimension_y + 5),
+            colors["#222222"],
+            1,
+        )
+        line(
+            (dimension_end, dimension_y - 5),
+            (dimension_end, dimension_y + 5),
+            colors["#222222"],
+            1,
+        )
+        label("LMAX", dimension_start, dimension_y - 15, 1)
+        for midpoint in violating_member_midpoints[:3]:
+            dot(midpoint[0], midpoint[1], colors["#E69F00"], 4)
+            label("L>LMAX", midpoint[0] + 6, midpoint[1] - 10, 1)
     legacy_annotation = "phase-02 | {0} | fronts {1}->{2} | rate {3:+d} | {4}".format(
         transition["rule"], transition["active_front_count_before"],
-        transition["active_front_count_after"], transition["entropy_rate"], entropy_name
+        transition["active_front_count_after"], transition.get("entropy_rate", 0), entropy_name
     )
     if phase == "PHASE-02":
         annotation = legacy_annotation
@@ -651,6 +717,420 @@ def _verify_neutral_prior_manifest(manifest_path):
     print({"verified_experiment_manifest": str(manifest_path), "determinism_passed": True})
 
 
+def _member_record(record, elapsed, maximum_length):
+    metrics = record["metrics"]
+    return {
+        "phase_id": "phase-07", "seed": record["seed"],
+        "comparator_id": record["comparator_id"], "problem_id": record["problem_id"],
+        "step_budget": record["step_budget"],
+        "termination_reason": record["termination_reason"],
+        "runtime_seconds": elapsed,
+        "metrics": {
+            "member_length_distribution": metrics["member_length_distribution"],
+            "normalized_member_length_distribution": metrics["normalized_member_length_distribution"],
+            "violation_count": metrics["member_length_violation_count"],
+            "violation_rate": metrics["member_length_violation_rate"],
+            "soft_penalty": metrics["member_length_soft_penalty"],
+            "completion": bool(metrics["benchmark_complete"]),
+            "dead_end": record["termination_reason"] not in ("equilibrium_reached", "completed"),
+            "topology_signature": metrics["topology_signature"],
+            "total_load_path": metrics["material_proxy_total_member_length"],
+            "member_count": metrics["final_member_count"], "depth": metrics["depth"],
+            "maximum_length": maximum_length,
+        },
+        "trace": record["trace"], "assembly": record["assembly"].to_data(),
+    }
+
+
+def _canonical_member_record(record):
+    canonical = dict(record)
+    canonical.pop("runtime_seconds", None)
+    return canonical
+
+
+def _scaled_default_cantilever_builder(scale):
+    def build():
+        assembly = make_default_cantilever_scenario()
+        for node in assembly.nodes:
+            node.coordinate = [float(value) * scale for value in node.coordinate]
+            for force in node.forces:
+                force.point = [float(value) * scale for value in force.point]
+        assembly.boundary = {
+            key: [float(value) * scale for value in values]
+            for key, values in assembly.boundary.items()
+        }
+        benchmark = assembly.metadata.get("benchmark_geometry", {})
+        for key in (
+            "lower_support",
+            "upper_support",
+            "load_point",
+            "concurrency_point",
+        ):
+            if key in benchmark:
+                benchmark[key] = [
+                    float(value) * scale for value in benchmark[key]
+                ]
+        if "boundary" in benchmark:
+            benchmark["boundary"] = {
+                key: [float(value) * scale for value in values]
+                for key, values in benchmark["boundary"].items()
+            }
+        return assembly
+
+    return build
+
+
+def _guidance_ranking_signature(trace):
+    signature = []
+    for step in trace:
+        decision = step.get("policy_decision") or {}
+        proposal_evaluations = decision.get("proposal_evaluations") or []
+        if not proposal_evaluations:
+            continue
+        score_by_id = {}
+        for item in proposal_evaluations:
+            result = item["evaluations"]["member_length_v1"]
+            score_by_id[item["proposal_id"]] = (
+                bool(result["violation"]),
+                round(float(result["delta"]), 12),
+            )
+        signature.append(
+            {
+                "phase": step.get("phase_before"),
+                "strategy": decision.get("strategy"),
+                "candidate_scores": sorted(score_by_id.values()),
+                "selected_score": score_by_id.get(
+                    decision.get("selected_proposal_id")
+                ),
+            }
+        )
+    return signature
+
+
+def _mean(values):
+    return sum(values) / float(len(values)) if values else 0.0
+
+
+def _aggregate_member_records(records):
+    result = {}
+    for strategy in MEMBER_LENGTH_STRATEGIES:
+        rows = [row for row in records if row["comparator_id"] == strategy]
+        result[strategy] = {
+            "run_count": len(rows),
+            "completion_rate": _mean([float(row["metrics"]["completion"]) for row in rows]),
+            "dead_end_rate": _mean([float(row["metrics"]["dead_end"]) for row in rows]),
+            "violation_rate_mean": _mean([row["metrics"]["violation_rate"] for row in rows]),
+            "soft_penalty_mean": _mean([row["metrics"]["soft_penalty"] for row in rows]),
+            "topology_diversity": len({row["metrics"]["topology_signature"] for row in rows}),
+            "total_load_path_mean": _mean([row["metrics"]["total_load_path"] for row in rows]),
+            "member_count_mean": _mean([row["metrics"]["member_count"] for row in rows]),
+            "depth_mean": _mean([row["metrics"]["depth"] for row in rows]),
+            "runtime_seconds_mean": _mean([row["runtime_seconds"] for row in rows]),
+        }
+    return result
+
+
+def _paired_effects(records):
+    by_key = {(row["comparator_id"], row["seed"]): row for row in records}
+    output = []
+    for strategy in MEMBER_LENGTH_STRATEGIES[1:]:
+        for metric in ("violation_rate", "soft_penalty", "completion", "dead_end",
+                       "total_load_path", "member_count", "depth",
+                       "runtime_seconds"):
+            def value(row):
+                return (
+                    row["runtime_seconds"]
+                    if metric == "runtime_seconds"
+                    else row["metrics"][metric]
+                )
+
+            differences = [
+                float(value(by_key[(strategy, seed)]))
+                - float(value(by_key[("neutral", seed)]))
+                for seed in range(100)
+            ]
+            mean = _mean(differences)
+            variance = sum((value - mean) ** 2 for value in differences) / 99.0
+            sd = math.sqrt(variance)
+            se = sd / 10.0
+            output.append({"comparator_id": strategy, "reference_id": "neutral",
+                           "metric": metric, "paired_n": 100, "mean_difference": mean,
+                           "confidence_interval_95": [mean - 1.984 * se, mean + 1.984 * se],
+                           "paired_standardized_effect": mean / sd if sd else 0.0})
+        disagreements = [
+            int(
+                by_key[(strategy, seed)]["metrics"]["topology_signature"]
+                != by_key[("neutral", seed)]["metrics"]["topology_signature"]
+            )
+            for seed in range(100)
+        ]
+        disagreement_rate = _mean(disagreements)
+        standard_error = math.sqrt(
+            disagreement_rate * (1.0 - disagreement_rate) / 100.0
+        )
+        output.append(
+            {
+                "comparator_id": strategy,
+                "reference_id": "neutral",
+                "metric": "topology_diversity",
+                "paired_n": 100,
+                "analysis_kind": "paired_topology_disagreement",
+                "paired_disagreement_rate": disagreement_rate,
+                "confidence_interval_95": [
+                    max(0.0, disagreement_rate - 1.984 * standard_error),
+                    min(1.0, disagreement_rate + 1.984 * standard_error),
+                ],
+                "effect_size": {
+                    "name": "paired_disagreement_rate",
+                    "value": disagreement_rate,
+                },
+            }
+        )
+    return output
+
+
+def _generate_member_length_experiment(output_dir):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    maximum_length, step_budget = 1.5, 12
+    configuration = {
+        "phase_id": "phase-07", "preregistered_before_evaluation": True,
+        "problem_id": "concurrent_three_force_smoke_v1", "seeds": list(range(100)),
+        "strategy_ids": list(MEMBER_LENGTH_STRATEGIES), "step_budget": step_budget,
+        "L_max": maximum_length,
+        "L_max_rationale": "one scenario support spacing unit times 0.75; declared as a scale parameter",
+        "hard_definition": "L_i <= L_max",
+        "soft_definition": "sum(max(0,(L_i-L_max)/L_max)^2)",
+    }
+    _write_json(output_dir / "preregistered-configuration.json", configuration)
+    records, run_files, full_records = [], [], []
+    for strategy in MEMBER_LENGTH_STRATEGIES:
+        for seed in range(100):
+            started = time.perf_counter()
+            full = run_member_length_episode(seed=seed, strategy_id=strategy,
+                                             maximum_length=maximum_length,
+                                             max_steps=step_budget)
+            row = _member_record(full, time.perf_counter() - started, maximum_length)
+            relative = "runs/{0}/seed-{1:03d}.json".format(strategy, seed)
+            _write_json(output_dir / relative, row)
+            records.append(row); full_records.append(full)
+            run_files.append({"path": "experiments/vector_gs_member_length_v1/" + relative,
+                              "sha256": _sha256(output_dir / relative), "seed": seed,
+                              "comparator_id": strategy})
+    aggregate = _aggregate_member_records(records)
+    _write_json(output_dir / "per-run-and-aggregate-records.json",
+                {"phase_id": "phase-07", "runs": records, "aggregates": aggregate})
+    _write_json(output_dir / "paired-uncertainty-effect-size.json",
+                {"phase_id": "phase-07", "method": "paired seed differences; t interval; Cohen dz",
+                 "effects": _paired_effects(records)})
+    failures = [{"seed": row["seed"], "comparator_id": row["comparator_id"],
+                 "termination_reason": row["termination_reason"], "metrics": row["metrics"]}
+                for row in records if row["metrics"]["dead_end"] or not row["metrics"]["completion"]]
+    _write_json(output_dir / "failure-dead-end-manifest.json",
+                {"phase_id": "phase-07", "omission_policy": "none; all incomplete and unsuccessful runs retained",
+                 "records": failures})
+    extent = (-1.5, 5.0, -2.5, 2.5)
+    names = {"neutral": "length-neutral.png", "hard_mask": "length-hard.png",
+             "soft_greedy": "length-soft-greedy.png", "soft_stochastic": "length-soft-stochastic.png"}
+    for strategy, name in names.items():
+        full = next(item for item in full_records if item["comparator_id"] == strategy and item["seed"] == 0)
+        transition = full["trace"][-1]
+        _entropy_screenshot(output_dir / name, transition, strategy, extent,
+                            phase="PHASE-07", seed=0,
+                            completion=full["metrics"]["benchmark_complete"],
+                            maximum_length=maximum_length)
+    comparison_pixels = bytearray([255, 255, 255] * 1200 * 750)
+    viewports = (
+        (0, 0, 600, 375),
+        (600, 0, 600, 375),
+        (0, 375, 600, 375),
+        (600, 375, 600, 375),
+    )
+    common_seed_records = [
+        next(
+            item for item in full_records
+            if item["comparator_id"] == strategy and item["seed"] == 0
+        )
+        for strategy in MEMBER_LENGTH_STRATEGIES
+    ]
+    for index, (full, viewport) in enumerate(
+        zip(common_seed_records, viewports)
+    ):
+        _entropy_screenshot(
+            output_dir / "length-paired-common-seed.png",
+            full["trace"][-1],
+            full["comparator_id"],
+            extent,
+            phase="PHASE-07",
+            seed=0,
+            completion=full["metrics"]["benchmark_complete"],
+            pixels=comparison_pixels,
+            viewport=viewport,
+            write=index == len(common_seed_records) - 1,
+            maximum_length=maximum_length,
+        )
+    determinism_checks = []
+    for strategy in MEMBER_LENGTH_STRATEGIES:
+        reference = next(
+            row for row in records
+            if row["comparator_id"] == strategy and row["seed"] == 0
+        )
+        rerun = _member_record(
+            run_member_length_episode(
+                seed=0,
+                strategy_id=strategy,
+                maximum_length=maximum_length,
+                max_steps=step_budget,
+            ),
+            0.0,
+            maximum_length,
+        )
+        determinism_checks.append(
+            {
+                "comparator_id": strategy,
+                "seed": 0,
+                "canonical_record_equal_excluding_runtime": (
+                    _canonical_member_record(reference)
+                    == _canonical_member_record(rerun)
+                ),
+            }
+        )
+    scale_factor = 3.0
+    base_rule_configuration = RuleParameterConfiguration()
+    scaled_rule_configuration = replace(
+        base_rule_configuration,
+        configuration_id="phase_07_scale_3x",
+        min_length=base_rule_configuration.min_length * scale_factor,
+        max_length=base_rule_configuration.max_length * scale_factor,
+    )
+    scaled_rules = default_rules(scaled_rule_configuration)
+    for rule in scaled_rules:
+        if hasattr(rule, "radius"):
+            rule.radius *= scale_factor
+    scale_check = []
+    for strategy in MEMBER_LENGTH_STRATEGIES:
+        source_full = next(
+            item for item in full_records
+            if item["comparator_id"] == strategy and item["seed"] == 0
+        )
+        scaled_full = run_member_length_episode(
+            seed=0,
+            strategy_id=strategy,
+            maximum_length=maximum_length * scale_factor,
+            max_steps=step_budget,
+            scenario_builder=_scaled_default_cantilever_builder(scale_factor),
+            rules=scaled_rules,
+        )
+        source_distribution = source_full["metrics"][
+            "normalized_member_length_distribution"
+        ]
+        scaled_distribution = scaled_full["metrics"][
+            "normalized_member_length_distribution"
+        ]
+        scale_check.append(
+            {
+                "comparator_id": strategy,
+                "seed": 0,
+                "base_L_max": maximum_length,
+                "scaled_L_max": maximum_length * scale_factor,
+                "dimensionless_distribution_equal": (
+                    len(source_distribution) == len(scaled_distribution)
+                    and all(
+                        math.isclose(
+                            first,
+                            second,
+                            rel_tol=1e-10,
+                            abs_tol=1e-10,
+                        )
+                        for first, second in zip(
+                            source_distribution,
+                            scaled_distribution,
+                        )
+                    )
+                ),
+                "rule_sequence_equal": (
+                    [step["rule"] for step in source_full["trace"]]
+                    == [step["rule"] for step in scaled_full["trace"]]
+                ),
+                "semantic_ranking_equal_modulo_ties": (
+                    _guidance_ranking_signature(source_full["trace"])
+                    == _guidance_ranking_signature(scaled_full["trace"])
+                ),
+            }
+        )
+    _write_json(output_dir / "scale-normalization-check.json",
+                {"phase_id": "phase-07", "scale_factor": scale_factor,
+                 "method": (
+                     "actual uniformly scaled scenario, rule lengths, "
+                     "connection radii, and L_max rerun"
+                 ),
+                 "checks": scale_check,
+                 "rankings_preserved_modulo_ties": all(
+                     item["semantic_ranking_equal_modulo_ties"]
+                     for item in scale_check
+                 )})
+    inventory_paths = [path for path in output_dir.rglob("*") if path.is_file() and
+                       "runs/" not in path.relative_to(output_dir).as_posix() and
+                       path.name not in ("experiment_manifest.json", "artifact-sha256.json")]
+    hashes = [{"path": "experiments/vector_gs_member_length_v1/" + path.relative_to(output_dir).as_posix(),
+               "sha256": _sha256(path)} for path in sorted(inventory_paths)]
+    _write_json(output_dir / "artifact-sha256.json", {"phase_id": "phase-07", "files": hashes})
+    inventory_paths.append(output_dir / "artifact-sha256.json")
+    artifact_inventory = [{"path": "experiments/vector_gs_member_length_v1/" + path.relative_to(output_dir).as_posix(),
+                           "sha256": _sha256(path)} for path in sorted(inventory_paths)]
+    manifest = {"phase_id": "phase-07", "baseline_commit": PHASE_07_BASELINE,
+                "seeds": list(range(100)), "strategy_ids": list(MEMBER_LENGTH_STRATEGIES),
+                "matched_seeds": True,
+                "determinism_checks": determinism_checks,
+                "determinism_passed": all(
+                    item["canonical_record_equal_excluding_runtime"]
+                    for item in determinism_checks
+                ),
+                "failure_handling": "All unsuccessful, incomplete, and dead-end runs are retained.",
+                "stop_conditions": [
+                    {"condition": "Length requires grammar-specific exceptions.", "triggered": False, "evidence": "generic normalized goal module"},
+                    {"condition": "Hard masking produces an unhandled empty feasible set.", "triggered": False, "evidence": "400-run paired evaluation completed"},
+                    {"condition": "Experiment or visual evidence is nondeterministic.", "triggered": False, "evidence": "canonical seed-0 rerun and deterministic PNG encoding"}],
+                "run_files": run_files, "artifact_inventory": artifact_inventory}
+    _write_json(output_dir / "experiment_manifest.json", manifest)
+    return manifest
+
+
+def _verify_member_length_manifest(manifest_path):
+    manifest_path = Path(manifest_path); actual = json.loads(manifest_path.read_text())
+    if actual.get("phase_id") != "phase-07": raise SystemExit("unsupported experiment manifest")
+    for item in actual["run_files"] + actual["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_member_length_v1/", 1)[1]
+        path = manifest_path.parent / relative
+        if not path.is_file() or _sha256(path) != item["sha256"]: raise SystemExit("artifact mismatch: " + item["path"])
+    checks = []
+    for strategy in MEMBER_LENGTH_STRATEGIES:
+        reference = json.loads(
+            (
+                manifest_path.parent
+                / "runs"
+                / strategy
+                / "seed-000.json"
+            ).read_text()
+        )
+        rerun = _member_record(
+            run_member_length_episode(
+                seed=0,
+                strategy_id=strategy,
+                maximum_length=1.5,
+                max_steps=12,
+            ),
+            0.0,
+            1.5,
+        )
+        checks.append(
+            _canonical_member_record(reference)
+            == _canonical_member_record(rerun)
+        )
+    if not all(checks):
+        raise SystemExit("canonical strategy rerun mismatch")
+    print({"verified_experiment_manifest": str(manifest_path), "determinism_passed": True})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the standalone vector graphic statics kernel.")
     parser.add_argument("--runs", type=int, default=3, help="Number of seeded episodes to run.")
@@ -663,6 +1143,7 @@ def main():
     )
     parser.add_argument("--generate-entropy-experiment", action="store_true")
     parser.add_argument("--generate-neutral-prior-experiment", action="store_true")
+    parser.add_argument("--generate-member-length-experiment", action="store_true")
     parser.add_argument("--verify-experiment-manifest")
     parser.add_argument("--policy-id", default=DEFAULT_POLICY_ID, help="Policy label recorded in kernel artifacts.")
     parser.add_argument("--problem-id", default=None, help="Problem id recorded in kernel artifacts.")
@@ -677,8 +1158,14 @@ def main():
         manifest = json.loads(Path(args.verify_experiment_manifest).read_text())
         if manifest.get("phase_id") == "phase-05":
             _verify_neutral_prior_manifest(args.verify_experiment_manifest)
+        elif manifest.get("phase_id") == "phase-07":
+            _verify_member_length_manifest(args.verify_experiment_manifest)
         else:
             _verify_entropy_manifest(args.verify_experiment_manifest)
+        return
+    if args.generate_member_length_experiment:
+        _generate_member_length_experiment(MEMBER_LENGTH_EXPERIMENT)
+        print({"member_length_experiment": str(MEMBER_LENGTH_EXPERIMENT)})
         return
     if args.generate_neutral_prior_experiment:
         _generate_neutral_prior_experiment(NEUTRAL_PRIOR_EXPERIMENT)

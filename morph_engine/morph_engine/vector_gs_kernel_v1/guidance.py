@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from .geometry import distance
+
 
 HARD_CONSTRAINT_MASK = "hard_constraint_mask"
 GREEDY_SCORE = "greedy_score"
@@ -33,6 +35,58 @@ class GoalModule:
 
     def evaluate_proposal(self, state, proposal):
         raise NotImplementedError
+
+
+class MemberLengthGoal(GoalModule):
+    """Declared scale-normalized member-length objective."""
+
+    goal_id = "member_length_v1"
+
+    def __init__(self, maximum_length, hard=False, weight=1.0):
+        if float(maximum_length) <= 0.0:
+            raise ValueError("maximum_length must be positive")
+        self.maximum_length = float(maximum_length)
+        self.hard = bool(hard)
+        self.weight = float(weight)
+
+    def _lengths(self, state):
+        nodes = {node.node_id: node for node in state.nodes}
+        return [distance(nodes[item.start_node].coordinate, nodes[item.end_node].coordinate)
+                for item in state.members]
+
+    def _proposed_lengths(self, state, proposal):
+        declared_segments = getattr(
+            proposal, "predicted_added_member_segments", None
+        )
+        if declared_segments is not None:
+            return [
+                distance(start, end)
+                for start, end in declared_segments
+            ]
+        parameters = proposal.parameters
+        lengths = [float(parameters[key]) for key in ("length", "length_a", "length_b")
+                   if key in parameters]
+        return lengths
+
+    def _penalty(self, lengths):
+        return sum(max(0.0, (value - self.maximum_length) / self.maximum_length) ** 2
+                   for value in lengths)
+
+    def evaluate_state(self, state):
+        lengths = self._lengths(state)
+        penalty = self._penalty(lengths)
+        return {"value_before": penalty, "predicted_value_after": penalty, "delta": 0.0,
+                "violation": self.hard and any(value > self.maximum_length for value in lengths),
+                "explanation": "exact normalized squared exceedance over declared L_max"}
+
+    def evaluate_proposal(self, state, proposal):
+        before = self._penalty(self._lengths(state))
+        added = self._proposed_lengths(state, proposal)
+        after = before + self._penalty(added)
+        return {"value_before": before, "predicted_value_after": after,
+                "delta": before - after,
+                "violation": self.hard and any(value > self.maximum_length for value in added),
+                "explanation": "proposal member lengths normalized by declared L_max"}
 
 
 def _validate_result(result):
@@ -122,9 +176,18 @@ class GuidanceEngine:
                 selected = max(admissible, key=self._lexicographic_score)["proposal"]
                 basis = "lexicographic_goal_delta"
             else:
-                scores = [max(0.0, self._aggregate_score(item)) for item in admissible]
-                total = sum(scores)
-                weights = scores if total > 0.0 else [1.0] * len(admissible)
+                # Declared goal deltas can differ by floating-point noise after
+                # a uniform geometric rescaling. Quantize only the sampling
+                # weights so dimensionally equivalent rankings consume the
+                # same random draw and select the same proposal.
+                scores = [round(self._aggregate_score(item), 12) for item in admissible]
+                minimum = min(scores)
+                weights = [
+                    score - minimum if minimum < 0.0 else max(0.0, score)
+                    for score in scores
+                ]
+                total = sum(weights)
+                weights = weights if total > 0.0 else [1.0] * len(admissible)
                 pick = rng.uniform(0.0, sum(weights))
                 running = 0.0
                 selected = admissible[-1]["proposal"]

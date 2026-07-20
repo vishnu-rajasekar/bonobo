@@ -1159,6 +1159,185 @@ def test_goal_free_guidance_is_relabel_invariant_modulo_declared_order_ties():
     assert (first.rule_family, first.rule_name) == (second.rule_family, second.rule_name)
 
 
+def test_member_length_goal_implements_exact_hard_and_soft_definitions_and_scales():
+    from copy import deepcopy
+    from morph_engine.vector_gs_kernel_v1.guidance import MemberLengthGoal
+    from morph_engine.vector_gs_kernel_v1.model import Member
+    from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
+
+    assembly = make_default_cantilever_scenario()
+    assembly.members = [Member("m", "0", "1")]
+    proposal = ActionProposal("p", "creation", "CreateNode", ["0"],
+                              {"length": 3.0}, "grow", validity=True)
+    soft = MemberLengthGoal(2.0)
+    assert soft.evaluate_state(assembly)["predicted_value_after"] == 0.0
+    assert soft.evaluate_proposal(assembly, proposal)["predicted_value_after"] == 0.25
+    assert soft.evaluate_proposal(assembly, proposal)["delta"] == -0.25
+    assert MemberLengthGoal(2.0, hard=True).evaluate_proposal(
+        assembly, proposal
+    )["violation"] is True
+
+    scaled = deepcopy(assembly)
+    for node in scaled.nodes:
+        node.coordinate = [value * 7.0 for value in node.coordinate]
+    scaled_proposal = deepcopy(proposal)
+    scaled_proposal.parameters["length"] *= 7.0
+    assert MemberLengthGoal(14.0).evaluate_state(scaled) == soft.evaluate_state(assembly)
+    assert (MemberLengthGoal(14.0).evaluate_proposal(scaled, scaled_proposal)
+            ["predicted_value_after"] == 0.25)
+
+
+def test_typed_closure_proposals_declare_goal_independent_added_segments():
+    from morph_engine.vector_gs_kernel_v1.guidance import MemberLengthGoal
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.CLOSE
+    proposals, _ = VectorGSKernelV1(seed=0).enumerate_action_proposals(
+        assembly
+    )
+
+    assert {
+        proposal.parameters["kind"] for proposal in proposals
+    } >= {"progressive_intersection", "reuse_existing_hub"}
+    assert all(
+        proposal.predicted_added_member_segments for proposal in proposals
+    )
+    assert all(
+        MemberLengthGoal(1.5, hard=True).evaluate_proposal(
+            assembly, proposal
+        )["violation"]
+        for proposal in proposals
+    )
+    assert all(
+        not hasattr(proposal, "predicted_member_lengths")
+        for proposal in proposals
+    )
+
+    support = Node(
+        "support",
+        [0.0, 0.0, 0.0],
+        NodeType.SUPPORT,
+        [
+            Force([0.0, 0.0, 0.0], [0.0, 10.0, 0.0], ForceKind.REACTION),
+            Force([0.0, 0.0, 0.0], [0.0, -10.0, 0.0], ForceKind.TEMPORARY),
+        ],
+        True,
+    )
+    load = Node(
+        "load",
+        [0.0, 1.0, 0.0],
+        NodeType.LOAD,
+        [
+            Force([0.0, 1.0, 0.0], [0.0, -10.0, 0.0], ForceKind.APPLIED),
+            Force([0.0, 1.0, 0.0], [0.0, 10.0, 0.0], ForceKind.TEMPORARY),
+        ],
+        True,
+    )
+    two_front_assembly = Assembly(
+        [support, load], [], BOUNDARY, state=GenerationState.CLOSE
+    )
+    two_front_proposals, _ = VectorGSKernelV1(seed=0).enumerate_action_proposals(
+        two_front_assembly
+    )
+
+    assert two_front_proposals
+    assert all(
+        proposal.parameters == {"active_count": 2}
+        and len(proposal.predicted_added_member_segments) == 1
+        and MemberLengthGoal(0.5, hard=True).evaluate_proposal(
+            two_front_assembly, proposal
+        )["violation"]
+        for proposal in two_front_proposals
+    )
+
+
+def test_weighted_stochastic_guidance_preserves_negative_score_ordering():
+    from morph_engine.vector_gs_kernel_v1.guidance import GoalModule
+    from morph_engine.vector_gs_kernel_v1.guidance import GuidanceEngine
+    from morph_engine.vector_gs_kernel_v1.guidance import WEIGHTED_STOCHASTIC_SCORE
+    from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
+
+    class NegativeDeltaGoal(GoalModule):
+        goal_id = "negative_delta"
+
+        def evaluate_state(self, state):
+            del state
+            return {
+                "value_before": 0,
+                "predicted_value_after": 0,
+                "delta": 0,
+                "violation": False,
+                "explanation": "state baseline",
+            }
+
+        def evaluate_proposal(self, state, proposal):
+            del state
+            delta = -1.0 if proposal.proposal_id == "better" else -3.0
+            return {
+                "value_before": 0,
+                "predicted_value_after": -delta,
+                "delta": delta,
+                "violation": False,
+                "explanation": "declared negative minimization score",
+            }
+
+    proposals = [
+        ActionProposal(proposal_id="better", validity=True),
+        ActionProposal(proposal_id="worse", validity=True),
+    ]
+    selected = GuidanceEngine(
+        [NegativeDeltaGoal()], WEIGHTED_STOCHASTIC_SCORE
+    ).select({}, proposals, __import__("random").Random(0))
+
+    assert selected.proposal_id == "better"
+
+
+def test_closure_selection_routes_feasible_proposals_through_active_policy():
+    class RecordingPolicy:
+        def __init__(self):
+            self.calls = []
+            self.last_explanation = None
+
+        def select(self, state, feasible_proposals, rng):
+            del rng
+            proposals = list(feasible_proposals)
+            self.calls.append((state, proposals))
+            selected = proposals[-1] if proposals else None
+            self.last_explanation = {
+                "policy_id": "recording_policy",
+                "basis": "test_selected_last_feasible_closure",
+                "feasible_proposal_count": len(proposals),
+                "candidate_count": len(proposals),
+                "selected_proposal_id": (
+                    None if selected is None else selected.proposal_id
+                ),
+                "declared_entropy_rate": (
+                    None if selected is None else selected.entropy_rate
+                ),
+                "goal_score": None,
+            }
+            return selected
+
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.CLOSE
+    kernel = VectorGSKernelV1(seed=0)
+    policy = RecordingPolicy()
+    kernel.policy = policy
+
+    selected, context = kernel._closure_selection(assembly)
+
+    assert len(policy.calls) == 1
+    state, proposals = policy.calls[0]
+    assert state == {
+        "phase": GenerationState.CLOSE,
+        "selection_mode": "phase_controlled_uniform_closure",
+    }
+    assert proposals
+    assert all(proposal.rule_name == "CloseStructure" for proposal in proposals)
+    assert selected is proposals[-1]
+    assert context["policy_decision"] == policy.last_explanation
+
+
 def test_typed_proposal_enumeration_is_complete_and_mutation_free():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO

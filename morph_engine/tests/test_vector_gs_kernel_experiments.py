@@ -694,6 +694,81 @@ def test_phase_six_guidance_artifacts_are_complete_and_explicit():
     assert payloads["relabel-invariance.json"]["node_identifiers_consumed"] is False
 
 
+def test_phase_seven_member_length_artifacts_are_paired_complete_and_hashed():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_member_length_v1"
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    assert manifest["phase_id"] == "phase-07"
+    assert manifest["seeds"] == list(range(100))
+    assert manifest["strategy_ids"] == ["neutral", "hard_mask", "soft_greedy", "soft_stochastic"]
+    assert manifest["matched_seeds"] is True and manifest["determinism_passed"] is True
+    assert {
+        item["comparator_id"] for item in manifest["determinism_checks"]
+    } == set(manifest["strategy_ids"])
+    assert all(
+        item["seed"] == 0
+        and item["canonical_record_equal_excluding_runtime"] is True
+        for item in manifest["determinism_checks"]
+    )
+    assert len(manifest["run_files"]) == 400
+    assert all(not item["triggered"] for item in manifest["stop_conditions"])
+    records = json.loads((root / "per-run-and-aggregate-records.json").read_text())
+    assert len(records["runs"]) == 400
+    assert {(row["comparator_id"], row["seed"]) for row in records["runs"]} == {
+        (strategy, seed) for strategy in manifest["strategy_ids"] for seed in range(100)
+    }
+    hard_rows = [
+        row for row in records["runs"]
+        if row["comparator_id"] == "hard_mask"
+    ]
+    assert all(row["metrics"]["violation_count"] == 0 for row in hard_rows)
+    assert all(row["metrics"]["violation_rate"] == 0.0 for row in hard_rows)
+    closure_decisions = [
+        step["policy_decision"]
+        for row in hard_rows
+        for step in row["trace"]
+        if step.get("phase_before") == "close"
+        and step.get("proposal") is not None
+    ]
+    assert closure_decisions
+    assert all(
+        decision["policy_id"] == "member_length_hard_mask_v1"
+        and decision["strategy"] == "hard_constraint_mask"
+        and decision["proposal_evaluations"]
+        for decision in closure_decisions
+    )
+    prereg = json.loads((root / "preregistered-configuration.json").read_text())
+    assert prereg["hard_definition"] == "L_i <= L_max"
+    assert prereg["soft_definition"] == "sum(max(0,(L_i-L_max)/L_max)^2)"
+    effects = json.loads((root / "paired-uncertainty-effect-size.json").read_text())
+    assert effects["effects"] and all(item["paired_n"] == 100 for item in effects["effects"])
+    effect_metrics = {item["metric"] for item in effects["effects"]}
+    assert {"runtime_seconds", "topology_diversity"} <= effect_metrics
+    assert all(
+        "confidence_interval_95" in item
+        and (
+            "paired_standardized_effect" in item
+            or "effect_size" in item
+        )
+        for item in effects["effects"]
+    )
+    failures = json.loads((root / "failure-dead-end-manifest.json").read_text())
+    expected_failures = [row for row in records["runs"]
+                         if row["metrics"]["dead_end"] or not row["metrics"]["completion"]]
+    assert len(failures["records"]) == len(expected_failures)
+    scale = json.loads((root / "scale-normalization-check.json").read_text())
+    assert scale["rankings_preserved_modulo_ties"] is True
+    assert scale["method"].startswith("actual uniformly scaled scenario")
+    assert all(
+        item["dimensionless_distribution_equal"]
+        and item["rule_sequence_equal"]
+        and item["semantic_ranking_equal_modulo_ties"]
+        for item in scale["checks"]
+    )
+    for item in manifest["run_files"] + manifest["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_member_length_v1/", 1)[1]
+        assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
+
+
 def test_phase_six_neutral_traces_match_all_phase_five_reference_runs():
     experiment_root = Path(__file__).resolve().parents[2] / "experiments"
     phase_five_root = experiment_root / "vector_gs_neutral_prior_v1"

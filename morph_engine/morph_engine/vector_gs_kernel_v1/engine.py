@@ -50,6 +50,21 @@ class NeutralProposalPolicy:
             return None
         if not all(proposal.validity for proposal in proposals):
             raise ValueError("policy input must contain only feasible proposals")
+        if (
+            isinstance(state, dict)
+            and state.get("selection_mode") == "phase_controlled_uniform_closure"
+        ):
+            selected = proposals[rng.randrange(0, len(proposals))]
+            self.last_explanation = {
+                "policy_id": self.policy_id,
+                "basis": "phase_controlled_uniform_closure",
+                "feasible_proposal_count": len(proposals),
+                "candidate_count": len(proposals),
+                "selected_proposal_id": selected.proposal_id,
+                "declared_entropy_rate": selected.entropy_rate,
+                "goal_score": None,
+            }
+            return selected
         has_declared_gdgs_groups = (
             self.policy_id == GDGS_NODE_RULE_UNIFORM_POLICY_ID
             and isinstance(state, dict)
@@ -377,8 +392,10 @@ class VectorGSKernelV1:
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()[:24]
         predicted = before
+        predicted_added_member_segments = []
         if validity and hasattr(rule, "apply"):
             clone = assembly.clone()
+            member_ids_before = {member.member_id for member in clone.members}
             preview_rng = random.Random()
             preview_rng.setstate(self.rng.getstate())
             preview = ActionProposal(
@@ -396,6 +413,15 @@ class VectorGSKernelV1:
             )
             rule.apply(clone, preview, preview_rng)
             predicted = len(clone.active_nodes())
+            clone_nodes = {node.node_id: node for node in clone.nodes}
+            predicted_added_member_segments = [
+                (
+                    tuple(clone_nodes[member.start_node].coordinate),
+                    tuple(clone_nodes[member.end_node].coordinate),
+                )
+                for member in clone.members
+                if member.member_id not in member_ids_before
+            ]
         proposal = ActionProposal(
             proposal_id=proposal_id,
             rule_family=rule_family(rule),
@@ -411,6 +437,9 @@ class VectorGSKernelV1:
             weight=getattr(raw, "weight", getattr(rule, "weight", 1)),
         )
         proposal.entropy_class = entropy_class(proposal.entropy_rate)
+        proposal.predicted_added_member_segments = tuple(
+            predicted_added_member_segments
+        )
         return proposal
 
     def _proposal_probabilities(self, proposals):
@@ -504,7 +533,11 @@ class VectorGSKernelV1:
 
     def _closure_selection(self, assembly):
         proposals = self._all_proposals(assembly)
-        proposal = proposals[self.rng.randrange(0, len(proposals))] if proposals else None
+        policy_state = {
+            "phase": semantic_phase(assembly.state),
+            "selection_mode": "phase_controlled_uniform_closure",
+        }
+        proposal = self.policy.select(policy_state, proposals, self.rng)
         context = self._selection_context(assembly.active_nodes())
         context.update(
             {
@@ -516,15 +549,8 @@ class VectorGSKernelV1:
                 "selected_rule_family": proposal.rule_name if proposal else None,
             }
         )
-        context["policy_decision"] = {
-            "policy_id": self.policy_id,
-            "basis": "phase_controlled_uniform_closure",
-            "feasible_proposal_count": len(proposals),
-            "candidate_count": len(proposals),
-            "selected_proposal_id": proposal.proposal_id if proposal else None,
-            "declared_entropy_rate": proposal.entropy_rate if proposal else None,
-            "goal_score": None,
-        }
+        if self.policy.last_explanation is not None:
+            context["policy_decision"] = dict(self.policy.last_explanation)
         return proposal, context
 
     def _temporary_front_count(self, assembly):
