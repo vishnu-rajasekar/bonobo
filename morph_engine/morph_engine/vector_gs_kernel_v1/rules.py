@@ -14,8 +14,11 @@ from .model import GenerationState
 from .model import Node
 from .model import NodeType
 from .operators import active_nodes
+from .operators import CLOSURE_MODES
+from .operators import STRICT_CLOSURE_MODE
 from .operators import assembly_member_between
 from .operators import boundary_ok
+from .operators import closest_active_nodes
 from .operators import closest_link
 from .operators import closure_ray_candidate
 from .operators import connect_two_forces
@@ -129,6 +132,7 @@ class RuleParameterConfiguration:
     extend_growth_step_limit: int = 8
     split_growth_step_limit: int = 8
     proposal_attempts: int = 16
+    closure_mode: str = STRICT_CLOSURE_MODE
 
     def __post_init__(self):
         if self.min_length <= 0.0 or self.max_length < self.min_length:
@@ -145,6 +149,8 @@ class RuleParameterConfiguration:
             self.split_growth_step_limit,
         ) < 0 or self.proposal_attempts < 1:
             raise ValueError("growth-step limits and proposal attempts must be valid")
+        if self.closure_mode not in CLOSURE_MODES:
+            raise ValueError("unsupported closure mode: {0}".format(self.closure_mode))
 
     def to_data(self):
         return {
@@ -161,6 +167,7 @@ class RuleParameterConfiguration:
             "extend_growth_step_limit": int(self.extend_growth_step_limit),
             "split_growth_step_limit": int(self.split_growth_step_limit),
             "proposal_attempts": int(self.proposal_attempts),
+            "closure_mode": self.closure_mode,
         }
 
 
@@ -259,22 +266,23 @@ class CreateNodeRule(BaseRule):
 
     def _candidate(self, assembly, node, params):
         loa = get_line_of_action(node)
-        temp = get_temp_force(node)
-        if loa is None or temp is None:
+        if loa is None or get_temp_force(node) is None:
             return None
-        direction = rotate_z(loa["direction"], params["angle"] + params["rotation"])
-        coordinate = add(node.coordinate, scale(direction, params["length"]))
+        placement_direction = rotate_z(loa["direction"], params["angle"])
+        coordinate = add(
+            node.coordinate,
+            scale(placement_direction, params["length"]),
+        )
         if not boundary_ok(coordinate, assembly) or assembly.node_exists_at(coordinate):
             return None
-        if not segment_is_admissible(
-            assembly,
-            node.node_id,
-            "__create_candidate__",
-            node.coordinate,
-            coordinate,
-        ):
-            return None
-        return {"coordinate": coordinate, "direction": direction, "temp": temp}
+        initial_temp_vector = rotate_z(
+            [0.0, 2.0, 0.0],
+            params["rotation"],
+        )
+        return {
+            "coordinate": coordinate,
+            "initial_temp_vector": initial_temp_vector,
+        }
 
     def apply(self, assembly, proposal, rng):
         node = assembly.node(proposal.target_node_ids[0])
@@ -282,36 +290,38 @@ class CreateNodeRule(BaseRule):
         if candidate is None:
             return assembly
         new_coordinate = candidate["coordinate"]
-        member_vector = scale(candidate["direction"], candidate["temp"].magnitude)
-        member_force = make_force(
-            node.coordinate,
-            member_vector,
-            ForceKind.MEMBER,
-            direction=ForceDirection.TENSION,
-            semantic_origin="create_node",
+        initial_temp_force = make_force(
+            new_coordinate,
+            candidate["initial_temp_vector"],
+            ForceKind.TEMPORARY,
+            direction=ForceDirection.COMPRESSION,
+            semantic_origin="create_node_initial_temp_force",
+            temporary_force_role="actionable_front",
         )
-        node.remove_temp_forces()
-        node.add_force(member_force)
-        equilibrate_node(node)
         new_node = Node(
             node_id=assembly.next_node_id(),
             coordinate=new_coordinate,
-            type=NodeType.END,
-            forces=[transfer_member_force(member_force, new_coordinate)],
+            type=NodeType.FLOAT,
+            forces=[initial_temp_force],
             active=True,
             metadata={"semantic_origin": "create_node"},
         )
-        equilibrate_node(new_node)
+        equilibrate_node(new_node, replace_temporary=False)
+        closing_temp_force = next(
+            force
+            for force in new_node.temp_forces()
+            if force.metadata.get("semantic_origin") == "equilibrate_node"
+        )
+        closing_temp_force.metadata["temporary_force_role"] = "closing_balance"
         assembly.add_node(new_node)
-        assembly.add_member(assembly_member_between(assembly, node.node_id, new_node.node_id, member_force))
         assembly.add_history(
             self.name,
             [node.node_id],
             proposal.params,
             {
                 "new_node": new_node.node_id,
-                "member_force_vector": list(member_force.vector),
-                "new_temp_force_vector": list(new_node.get_temp_force().vector),
+                "initial_temp_force_vector": list(initial_temp_force.vector),
+                "closing_temp_force_vector": list(closing_temp_force.vector),
             },
         )
         return assembly
@@ -501,20 +511,36 @@ class ConnectTwoNodesRule(BaseRule):
         self.factor = float(factor)
 
     def propose(self, assembly, node, rng):
-        if assembly.state != GenerationState.GO or not node.active:
+        if (
+            assembly.state != GenerationState.GO
+            or not node.active
+            or node.type not in {NodeType.FLOAT, NodeType.END}
+        ):
             return []
-        others = [other for other in active_nodes(assembly) if other.node_id != node.node_id]
-        proposals = []
-        for other in others:
-            if distance(node.coordinate, other.coordinate) <= self.radius and segment_is_admissible(
+        nearest = closest_active_nodes(node, assembly, count=1)
+        if not nearest:
+            return []
+        other = nearest[0]
+        if (
+            other.type not in {NodeType.FLOAT, NodeType.END}
+            or distance(node.coordinate, other.coordinate) > self.radius
+            or not segment_is_admissible(
                 assembly,
                 node.node_id,
                 other.node_id,
                 node.coordinate,
                 other.coordinate,
-            ):
-                proposals.append(RuleProposal(self.name, [node.node_id, other.node_id], {"factor": self.factor}, self.weight))
-        return proposals[:1]
+            )
+        ):
+            return []
+        return [
+            RuleProposal(
+                self.name,
+                [node.node_id, other.node_id],
+                {"factor": self.factor},
+                self.weight,
+            )
+        ]
 
     def applicable_to(self, assembly, node):
         return node is not None and bool(self.propose(assembly, node, None))
@@ -535,8 +561,10 @@ class ConnectTwoNodesRule(BaseRule):
         mag1 = temp1.magnitude
         mag2 = temp2.magnitude
         amplitude = min(mag1, mag2) + abs(mag1 - mag2) * proposal.params["factor"]
-        connector_1 = unit(sub(node2.coordinate, node1.coordinate))
-        connector_2 = unit(sub(node1.coordinate, node2.coordinate))
+        # GDGS Rule 4 creates a compression member: the nodal force points
+        # away from the opposite endpoint at each end of the member.
+        connector_1 = unit(sub(node1.coordinate, node2.coordinate))
+        connector_2 = unit(sub(node2.coordinate, node1.coordinate))
         if connector_1 is None or connector_2 is None:
             return assembly
         force1 = make_force(node1.coordinate, scale(connector_1, amplitude), ForceKind.MEMBER, direction=ForceDirection.COMPRESSION, semantic_origin="connect_two_nodes")
@@ -547,6 +575,8 @@ class ConnectTwoNodesRule(BaseRule):
         node2.add_force(force2)
         node1.active = True
         node2.active = True
+        node1.type = NodeType.CORNER
+        node2.type = NodeType.CORNER
         equilibrate_node(node1)
         equilibrate_node(node2)
         assembly.add_member(assembly_member_between(assembly, node1.node_id, node2.node_id, force1))
@@ -563,7 +593,16 @@ class ExtendAndConnectTwoNodesRule(BaseRule):
         self.radius = float(radius)
 
     def propose(self, assembly, node, rng):
-        if assembly.state != GenerationState.GO or not node.active:
+        if (
+            assembly.state != GenerationState.GO
+            or not node.active
+            or node.type not in {
+                NodeType.SUPPORT,
+                NodeType.LOAD,
+                NodeType.FLOAT,
+                NodeType.END,
+            }
+        ):
             return []
         projection = closest_link(node, assembly)
         if (
@@ -614,8 +653,11 @@ class CloseStructureRule(BaseRule):
     family = CLOSURE_FAMILY
     weight = 1
 
-    def __init__(self, loopcount=4):
+    def __init__(self, loopcount=4, closure_mode=STRICT_CLOSURE_MODE):
         self.loopcount = int(loopcount)
+        if closure_mode not in CLOSURE_MODES:
+            raise ValueError("unsupported closure mode: {0}".format(closure_mode))
+        self.closure_mode = closure_mode
 
     def diagnose(self, assembly):
         """Explain an empty closure proposal set without mutating state."""
@@ -628,7 +670,9 @@ class CloseStructureRule(BaseRule):
                 "candidate_intersections": [],
             }
         if count == 2:
-            resolvable = can_resolve_two_forces(assembly)
+            resolvable = can_resolve_two_forces(
+                assembly, closure_mode=self.closure_mode
+            )
             return {
                 "active_count": count,
                 "diagnostic_reason": (
@@ -656,6 +700,7 @@ class CloseStructureRule(BaseRule):
                             assembly,
                             source_sign,
                             target_sign,
+                            closure_mode=self.closure_mode,
                         )
                     )
         rejection_counts = {}
@@ -676,7 +721,7 @@ class CloseStructureRule(BaseRule):
             return []
         count = len(active_nodes(assembly))
         if count == 2:
-            if can_resolve_two_forces(assembly):
+            if can_resolve_two_forces(assembly, closure_mode=self.closure_mode):
                 return [RuleProposal(self.name, [node.node_id], {"active_count": count}, self.weight)]
             return []
         if count == 3:
@@ -699,7 +744,14 @@ class CloseStructureRule(BaseRule):
                 for other in active_nodes(assembly):
                     if other.node_id == node.node_id:
                         continue
-                    record = closure_ray_candidate(node, other, assembly, source_sign, target_sign)
+                    record = closure_ray_candidate(
+                        node,
+                        other,
+                        assembly,
+                        source_sign,
+                        target_sign,
+                        closure_mode=self.closure_mode,
+                    )
                     records.append(record)
                     if record["rejection_reason"] is None:
                         combination_candidates.append(
@@ -737,7 +789,7 @@ class CloseStructureRule(BaseRule):
     def apply(self, assembly, proposal, rng):
         nodes = active_nodes(assembly)
         if len(nodes) == 2:
-            if resolve_two_forces(assembly) and not active_nodes(assembly):
+            if resolve_two_forces(assembly, closure_mode=self.closure_mode) and not active_nodes(assembly):
                 assembly.add_history(
                     self.name,
                     [candidate.node_id for candidate in nodes],
@@ -771,6 +823,7 @@ class CloseStructureRule(BaseRule):
                 assembly,
                 source_ray_sign=ray_combination[0],
                 target_ray_sign=ray_combination[1],
+                closure_mode=self.closure_mode,
             )
         elif point is not None:
             connected = connect_two_forces(
@@ -780,6 +833,7 @@ class CloseStructureRule(BaseRule):
                 point,
                 source_ray_sign=ray_combination[0],
                 target_ray_sign=ray_combination[1],
+                closure_mode=self.closure_mode,
             )
         if connected:
             summary = {"progressive_closure_connection": True}
@@ -857,6 +911,6 @@ def default_rules(configuration=None):
         ),
         ConnectTwoNodesRule(),
         ExtendAndConnectTwoNodesRule(),
-        CloseStructureRule(),
+        CloseStructureRule(closure_mode=configuration.closure_mode),
         EndGenerationRule(),
     ]

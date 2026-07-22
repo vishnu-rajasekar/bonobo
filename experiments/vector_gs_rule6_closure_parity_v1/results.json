@@ -1,0 +1,470 @@
+{
+  "experiment_id": "rule6_closure_parity_v1",
+  "summaries": [
+    {
+      "comparator_id": "strict_uniform_g4",
+      "closure_mode": "strict_v1",
+      "policy_id": "gdgs_node_rule_uniform_v1",
+      "growth_limit": 4,
+      "role": "production baseline",
+      "run_count": 100,
+      "verified_completion_count": 1,
+      "verified_completion_rate": 0.01,
+      "verified_completion_wilson_95": [
+        0.0017674320641406505,
+        0.054486196178705315
+      ],
+      "benchmark_complete_count": 1,
+      "geometrically_valid_count": 100,
+      "axial_force_valid_count": 100,
+      "unique_verified_topology_signatures": 1,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.01,
+        "benchmark_completion_rate": 0.01,
+        "mean_accepted_steps": 9.28,
+        "mean_final_residual_magnitude": 17.365154721063753,
+        "mean_material_proxy_total_member_length": 9.237544782287294,
+        "support_connected_run_count": 61,
+        "geometrically_valid_run_count": 100,
+        "benchmark_complete_run_count": 1,
+        "invalidity_reason_counts": {},
+        "termination_reason_counts": {
+          "completed": 1,
+          "no_valid_closure": 99
+        },
+        "mean_growth_steps": 4.0,
+        "mean_closure_steps": 2.27,
+        "closure_start_step_distribution": {
+          "5": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 99,
+          "close->verify": 1,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->end": 1
+        },
+        "member_force_classification_valid_run_count": 100,
+        "total_tension_member_count": 151,
+        "total_compression_member_count": 696,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 245,
+          "stagnation": 185,
+          "divergence": 298
+        },
+        "maximum_front_count": 7,
+        "final_front_count": 3.48
+      },
+      "completed_seeds": [
+        5
+      ]
+    },
+    {
+      "comparator_id": "bounded_permissive_uniform_g4",
+      "closure_mode": "bounded_permissive_v1",
+      "policy_id": "gdgs_node_rule_uniform_v1",
+      "growth_limit": 4,
+      "role": "boundary-bounded permissive approximation",
+      "run_count": 100,
+      "verified_completion_count": 2,
+      "verified_completion_rate": 0.02,
+      "verified_completion_wilson_95": [
+        0.00550196755016235,
+        0.07001179072854388
+      ],
+      "benchmark_complete_count": 2,
+      "geometrically_valid_count": 30,
+      "axial_force_valid_count": 54,
+      "unique_verified_topology_signatures": 2,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.51,
+        "benchmark_completion_rate": 0.02,
+        "mean_accepted_steps": 11.02,
+        "mean_final_residual_magnitude": 8.015139106329682,
+        "mean_material_proxy_total_member_length": 12.66174280299794,
+        "support_connected_run_count": 79,
+        "geometrically_valid_run_count": 30,
+        "benchmark_complete_run_count": 2,
+        "invalidity_reason_counts": {
+          "crossing_members": 69,
+          "overlapping_members": 1
+        },
+        "termination_reason_counts": {
+          "completed": 2,
+          "geometrically_invalid": 3,
+          "no_valid_closure": 49,
+          "structurally_invalid": 46
+        },
+        "mean_growth_steps": 4.0,
+        "mean_closure_steps": 3.51,
+        "closure_start_step_distribution": {
+          "5": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 49,
+          "close->verify": 51,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->end": 2,
+          "verify->incomplete": 49
+        },
+        "member_force_classification_valid_run_count": 54,
+        "total_tension_member_count": 265,
+        "total_compression_member_count": 780,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 369,
+          "stagnation": 235,
+          "divergence": 298
+        },
+        "maximum_front_count": 7,
+        "final_front_count": 1.74
+      },
+      "completed_seeds": [
+        1,
+        5
+      ]
+    },
+    {
+      "comparator_id": "unbounded_permissive_uniform_g4",
+      "closure_mode": "unbounded_permissive_v1",
+      "policy_id": "gdgs_node_rule_uniform_v1",
+      "growth_limit": 4,
+      "role": "descriptive approximation of checked-in GDGS permissiveness",
+      "run_count": 100,
+      "verified_completion_count": 0,
+      "verified_completion_rate": 0.0,
+      "verified_completion_wilson_95": [
+        3.469446951953614e-18,
+        0.03699349820698568
+      ],
+      "benchmark_complete_count": 0,
+      "geometrically_valid_count": 9,
+      "axial_force_valid_count": 25,
+      "unique_verified_topology_signatures": 0,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.86,
+        "benchmark_completion_rate": 0.0,
+        "mean_accepted_steps": 12.3,
+        "mean_final_residual_magnitude": 1.8996895345962583,
+        "mean_material_proxy_total_member_length": 49.397807955770624,
+        "support_connected_run_count": 97,
+        "geometrically_valid_run_count": 9,
+        "benchmark_complete_run_count": 0,
+        "invalidity_reason_counts": {
+          "crossing_members": 81,
+          "nodes_outside_bounds": 68,
+          "overlapping_members": 1
+        },
+        "termination_reason_counts": {
+          "geometrically_invalid": 11,
+          "no_valid_closure": 14,
+          "structurally_invalid": 75
+        },
+        "mean_growth_steps": 4.0,
+        "mean_closure_steps": 4.44,
+        "closure_start_step_distribution": {
+          "5": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 14,
+          "close->verify": 86,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->incomplete": 86
+        },
+        "member_force_classification_valid_run_count": 25,
+        "total_tension_member_count": 312,
+        "total_compression_member_count": 884,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 462,
+          "stagnation": 270,
+          "divergence": 298
+        },
+        "maximum_front_count": 7,
+        "final_front_count": 0.46
+      },
+      "completed_seeds": []
+    },
+    {
+      "comparator_id": "strict_uniform_g3",
+      "closure_mode": "strict_v1",
+      "policy_id": "gdgs_node_rule_uniform_v1",
+      "growth_limit": 3,
+      "role": "matched controlled-randomness comparator",
+      "run_count": 100,
+      "verified_completion_count": 4,
+      "verified_completion_rate": 0.04,
+      "verified_completion_wilson_95": [
+        0.01566330399154762,
+        0.0983707143588792
+      ],
+      "benchmark_complete_count": 4,
+      "geometrically_valid_count": 100,
+      "axial_force_valid_count": 100,
+      "unique_verified_topology_signatures": 2,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.04,
+        "benchmark_completion_rate": 0.04,
+        "mean_accepted_steps": 8.17,
+        "mean_final_residual_magnitude": 15.040362988610843,
+        "mean_material_proxy_total_member_length": 8.578808861361566,
+        "support_connected_run_count": 68,
+        "geometrically_valid_run_count": 100,
+        "benchmark_complete_run_count": 4,
+        "invalidity_reason_counts": {},
+        "termination_reason_counts": {
+          "completed": 4,
+          "no_valid_closure": 96
+        },
+        "mean_growth_steps": 3.0,
+        "mean_closure_steps": 2.13,
+        "closure_start_step_distribution": {
+          "4": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 96,
+          "close->verify": 4,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->end": 4
+        },
+        "member_force_classification_valid_run_count": 100,
+        "total_tension_member_count": 151,
+        "total_compression_member_count": 570,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 225,
+          "stagnation": 157,
+          "divergence": 235
+        },
+        "maximum_front_count": 6,
+        "final_front_count": 2.96
+      },
+      "completed_seeds": [
+        1,
+        5,
+        13,
+        38
+      ]
+    },
+    {
+      "comparator_id": "strict_entropy_convergent_g3",
+      "closure_mode": "strict_v1",
+      "policy_id": "entropy_convergent_v1",
+      "growth_limit": 3,
+      "role": "strict semantic-recovery candidate",
+      "run_count": 100,
+      "verified_completion_count": 17,
+      "verified_completion_rate": 0.17,
+      "verified_completion_wilson_95": [
+        0.10893566114059931,
+        0.25548004767601123
+      ],
+      "benchmark_complete_count": 17,
+      "geometrically_valid_count": 100,
+      "axial_force_valid_count": 100,
+      "unique_verified_topology_signatures": 3,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.17,
+        "benchmark_completion_rate": 0.17,
+        "mean_accepted_steps": 7.43,
+        "mean_final_residual_magnitude": 12.20949589944789,
+        "mean_material_proxy_total_member_length": 7.949823538133378,
+        "support_connected_run_count": 80,
+        "geometrically_valid_run_count": 100,
+        "benchmark_complete_run_count": 17,
+        "invalidity_reason_counts": {},
+        "termination_reason_counts": {
+          "completed": 17,
+          "no_valid_closure": 83
+        },
+        "mean_growth_steps": 3.0,
+        "mean_closure_steps": 1.26,
+        "closure_start_step_distribution": {
+          "4": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 83,
+          "close->verify": 17,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->end": 17
+        },
+        "member_force_classification_valid_run_count": 100,
+        "total_tension_member_count": 131,
+        "total_compression_member_count": 467,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 185,
+          "stagnation": 226,
+          "divergence": 132
+        },
+        "maximum_front_count": 5,
+        "final_front_count": 2.16
+      },
+      "completed_seeds": [
+        1,
+        9,
+        10,
+        27,
+        28,
+        35,
+        37,
+        48,
+        50,
+        57,
+        69,
+        74,
+        79,
+        86,
+        89,
+        91,
+        94
+      ]
+    },
+    {
+      "comparator_id": "strict_uniform_g1",
+      "closure_mode": "strict_v1",
+      "policy_id": "gdgs_node_rule_uniform_v1",
+      "growth_limit": 1,
+      "role": "generation-count sensitivity only",
+      "run_count": 100,
+      "verified_completion_count": 21,
+      "verified_completion_rate": 0.21,
+      "verified_completion_wilson_95": [
+        0.141656540619153,
+        0.29979968834089865
+      ],
+      "benchmark_complete_count": 21,
+      "geometrically_valid_count": 100,
+      "axial_force_valid_count": 100,
+      "unique_verified_topology_signatures": 1,
+      "aggregate_metrics": {
+        "run_count": 100,
+        "completion_rate": 0.21,
+        "benchmark_completion_rate": 0.21,
+        "mean_accepted_steps": 5.86,
+        "mean_final_residual_magnitude": 10.357330856657217,
+        "mean_material_proxy_total_member_length": 6.745656171425579,
+        "support_connected_run_count": 75,
+        "geometrically_valid_run_count": 100,
+        "benchmark_complete_run_count": 21,
+        "invalidity_reason_counts": {},
+        "termination_reason_counts": {
+          "completed": 21,
+          "no_valid_closure": 79
+        },
+        "mean_growth_steps": 1.0,
+        "mean_closure_steps": 1.65,
+        "closure_start_step_distribution": {
+          "2": 100
+        },
+        "phase_transition_counts": {
+          "close->incomplete": 79,
+          "close->verify": 21,
+          "grow->close": 100,
+          "start->grow": 100,
+          "verify->end": 21
+        },
+        "member_force_classification_valid_run_count": 100,
+        "total_tension_member_count": 129,
+        "total_compression_member_count": 282,
+        "total_unknown_member_count": 0,
+        "entropy_class_counts": {
+          "convergence": 165,
+          "stagnation": 121,
+          "divergence": 100
+        },
+        "maximum_front_count": 4,
+        "final_front_count": 1.92
+      },
+      "completed_seeds": [
+        1,
+        3,
+        7,
+        8,
+        11,
+        12,
+        17,
+        24,
+        44,
+        50,
+        56,
+        68,
+        73,
+        74,
+        77,
+        78,
+        80,
+        81,
+        88,
+        91,
+        97
+      ]
+    }
+  ],
+  "paired_completion_effect": {
+    "comparison": "strict_entropy_convergent_g3 - strict_uniform_g3",
+    "paired_n": 100,
+    "guided_only_completions": 16,
+    "uniform_only_completions": 3,
+    "mean_paired_completion_difference": 0.13,
+    "exact_two_sided_mcnemar_p": 0.004425048828125
+  },
+  "deterministic_repeat": [
+    {
+      "comparator_id": "strict_uniform_g4",
+      "first_canonical_sha256": "1e506fa99789a4b1cf36ad880588153b1e52b2e0c2397dd780e1c79832b85438",
+      "repeat_canonical_sha256": "1e506fa99789a4b1cf36ad880588153b1e52b2e0c2397dd780e1c79832b85438",
+      "passed": true
+    },
+    {
+      "comparator_id": "bounded_permissive_uniform_g4",
+      "first_canonical_sha256": "fde449883df38e48afee29e8d426d7af6934c9df536a83875e07f4de29938c22",
+      "repeat_canonical_sha256": "fde449883df38e48afee29e8d426d7af6934c9df536a83875e07f4de29938c22",
+      "passed": true
+    },
+    {
+      "comparator_id": "unbounded_permissive_uniform_g4",
+      "first_canonical_sha256": "b6d62e2714688bdf07e04aabbbf02c6d544cd89afd53783b9313bf7fdedfc36c",
+      "repeat_canonical_sha256": "b6d62e2714688bdf07e04aabbbf02c6d544cd89afd53783b9313bf7fdedfc36c",
+      "passed": true
+    },
+    {
+      "comparator_id": "strict_uniform_g3",
+      "first_canonical_sha256": "3d293339b5b07bc400def1a11d5374f3684f62f0a28a494465ed34a93322266a",
+      "repeat_canonical_sha256": "3d293339b5b07bc400def1a11d5374f3684f62f0a28a494465ed34a93322266a",
+      "passed": true
+    },
+    {
+      "comparator_id": "strict_entropy_convergent_g3",
+      "first_canonical_sha256": "8a8651a30347516879a822fd2fb263e92134319ee0b845c7dd98d27a34138fa2",
+      "repeat_canonical_sha256": "8a8651a30347516879a822fd2fb263e92134319ee0b845c7dd98d27a34138fa2",
+      "passed": true
+    },
+    {
+      "comparator_id": "strict_uniform_g1",
+      "first_canonical_sha256": "195bbf93edb3655a61e7a962bed774d62a260e2b3a8087dd22c6b8231b711fd8",
+      "repeat_canonical_sha256": "195bbf93edb3655a61e7a962bed774d62a260e2b3a8087dd22c6b8231b711fd8",
+      "passed": true
+    }
+  ],
+  "conclusion": {
+    "gate_passed": true,
+    "decision": "retain_strict_rule6_and_advance_entropy_convergent_g3_as_scenario_specific_candidate",
+    "reason": "The permissive modes are diagnostic envelopes, not valid production semantics. The strict entropy-convergent generation-count-three configuration crosses the preregistered verified-completion gate without changing grammar applicability, graphic-statics operators, or verification.",
+    "limitations": [
+      "The gate is demonstrated on one planar three-force scenario.",
+      "Completion remains a minority outcome and must be reported with failures.",
+      "Generation count changes structural complexity and is not a universal optimum."
+    ]
+  }
+}

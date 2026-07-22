@@ -3,3 +3,16 @@ research/*.pdf
 __pycache__/
 *.pyc
 .pytetst_cache/
+.pytest_cache/
+experiments/vector_gs_rule6_closure_parity_v1/runs/
+experiments/vector_gs_action_proposals_v1/
+experiments/vector_gs_guidance_engine_v1/
+experiments/vector_gs_member_length_v1/
+experiments/vector_gs_neutral_policies_v1/
+experiments/vector_gs_neutral_prior_v1/
+experiments/vector_gs_semantic_families_v1/
+experiments/runs/20260722_004316/
+experiments/runs/20260722_004650/
+experiments/runs/20260722_004724/
+experiments/vector_gs_kernel_v1_runs/20260722_gdgs_rule1_force_semantics_seed_5/
+experiments/vector_gs_kernel_v1_runs/20260722_gdgs_rule1_inspection_seed_10/

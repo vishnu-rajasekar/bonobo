@@ -20,6 +20,14 @@ from .model import NodeType
 
 
 CONNECTION_TOLERANCE = 1e-9
+STRICT_CLOSURE_MODE = "strict_v1"
+BOUNDED_PERMISSIVE_CLOSURE_MODE = "bounded_permissive_v1"
+UNBOUNDED_PERMISSIVE_CLOSURE_MODE = "unbounded_permissive_v1"
+CLOSURE_MODES = {
+    STRICT_CLOSURE_MODE,
+    BOUNDED_PERMISSIVE_CLOSURE_MODE,
+    UNBOUNDED_PERMISSIVE_CLOSURE_MODE,
+}
 
 
 def _segments_overlap(p1, p2, q1, q2, tolerance):
@@ -78,6 +86,12 @@ def translate_force(force, coordinate):
 
 
 def reverse_force(force):
+    """Reverse both the force vector and its GDGS force class.
+
+    This is the vector equivalent of GDGS ``ReverseForce``.  Reversing both
+    values preserves the outward line of action while reversing the force
+    arrow stored in force space.
+    """
     return Force(
         point=list(force.point),
         vector=scale(force.vector, -1.0),
@@ -93,20 +107,48 @@ def get_temp_force(node):
 
 
 def flip_temp_force_dir(node):
+    """Flip only the GDGS tension/compression class of a temporary force.
+
+    GDGS ``FlipTempForceDir`` does not reverse the force line.  The operation
+    therefore selects the opposite geometric ray while preserving the
+    tail-to-head force vector used by the force polygon.
+    """
     temp = get_temp_force(node)
     if temp is None:
         return node
     node.remove_temp_forces()
-    node.add_force(reverse_force(temp))
+    node.add_force(
+        Force(
+            point=list(temp.point),
+            vector=list(temp.vector),
+            kind=temp.kind,
+            direction=temp.direction * -1,
+            related_member=temp.related_member,
+            metadata=dict(temp.metadata),
+        )
+    )
     rearrange_forces(node)
     return node
+
+
+def force_outward_direction(force):
+    """Return the GDGS line-of-action direction away from its node.
+
+    A tension line starts at the node, while a compression line ends at the
+    node.  With canonical tail-to-head vectors this is therefore
+    ``force.direction * unit(force.vector)``.
+    """
+    vector_direction = unit(force.vector)
+    if vector_direction is None:
+        return None
+    return scale(vector_direction, force.direction)
 
 
 def get_line_of_action(node):
     temp = get_temp_force(node)
     if temp is None:
         return None
-    direction = unit(temp.vector)
+    direction = force_outward_direction(temp)
     if direction is None:
         return None
     return {"point": list(node.coordinate), "direction": direction}
@@ -124,11 +166,23 @@ def transfer_member_force(force, coordinate):
 
 
 def rearrange_forces(node):
-    node.forces = sorted(node.forces, key=lambda force: -angle_xy(force.vector))
+    # GDGS orders the force locations clockwise around the node.  Compression
+    # lines terminate at the node, so their outward location is opposite their
+    # stored vector.
+    node.forces = sorted(
+        node.forces,
+        key=lambda force: -angle_xy(force_outward_direction(force) or force.vector),
+    )
     return node
 
 
-def equilibrate_node(node, tolerance=1e-12):
+def equilibrate_node(node, tolerance=1e-12, replace_temporary=True):
+    # Re-equilibration replaces, rather than compounds, an earlier residual.
+    # The checked-in GDGS rules normally remove the old temporary force before
+    # calling EquilibrateNode; doing it here makes that intended operator
+    # invariant explicit and idempotent.
+    if replace_temporary:
+        node.remove_temp_forces()
     node = rearrange_forces(node)
     total = [0.0, 0.0, 0.0]
     for force in node.forces:
@@ -143,7 +197,8 @@ def equilibrate_node(node, tolerance=1e-12):
         direction=ForceDirection.COMPRESSION,
         semantic_origin="equilibrate_node",
     )
-    node.remove_temp_forces()
+    if replace_temporary:
+        node.remove_temp_forces()
     node.add_force(temp)
     node.active = True
     return rearrange_forces(node)
@@ -208,7 +263,14 @@ def closest_link(node, assembly):
     return closest_projection(node, assembly, count=6, bidirectional=False)
 
 
-def connection_is_non_degenerate(node_a, node_b, assembly, intersection, tolerance=CONNECTION_TOLERANCE):
+def connection_is_non_degenerate(
+    node_a,
+    node_b,
+    assembly,
+    intersection,
+    tolerance=CONNECTION_TOLERANCE,
+    allow_crossings=False,
+):
     if node_a.node_id == node_b.node_id:
         return False
     if assembly.member_between(node_a.node_id, node_b.node_id) is not None:
@@ -220,14 +282,37 @@ def connection_is_non_degenerate(node_a, node_b, assembly, intersection, toleran
     if assembly.node_exists_at(intersection, tolerance=tolerance):
         return False
     candidate_id = "__connection_candidate__"
-    if not segment_is_admissible(assembly, node_a.node_id, candidate_id, node_a.coordinate, intersection, tolerance):
-        return False
-    if not segment_is_admissible(assembly, node_b.node_id, candidate_id, node_b.coordinate, intersection, tolerance):
-        return False
+    if allow_crossings:
+        for start, end in (
+            (node_a.coordinate, intersection),
+            (node_b.coordinate, intersection),
+        ):
+            if distance(start, end) <= tolerance:
+                return False
+            for member in assembly.members:
+                member_start = assembly.node(member.start_node).coordinate
+                member_end = assembly.node(member.end_node).coordinate
+                if _segments_overlap(start, end, member_start, member_end, tolerance):
+                    return False
+    else:
+        if not segment_is_admissible(assembly, node_a.node_id, candidate_id, node_a.coordinate, intersection, tolerance):
+            return False
+        if not segment_is_admissible(assembly, node_b.node_id, candidate_id, node_b.coordinate, intersection, tolerance):
+            return False
     return True
 
 
-def closure_ray_candidate(node_a, node_b, assembly, source_ray_sign, target_ray_sign, tolerance=CONNECTION_TOLERANCE):
+def closure_ray_candidate(
+    node_a,
+    node_b,
+    assembly,
+    source_ray_sign,
+    target_ray_sign,
+    tolerance=CONNECTION_TOLERANCE,
+    closure_mode=STRICT_CLOSURE_MODE,
+):
+    if closure_mode not in CLOSURE_MODES:
+        raise ValueError("unsupported closure mode: {0}".format(closure_mode))
     record = {
         "source_node": node_a.node_id,
         "target_node": node_b.node_id,
@@ -262,7 +347,7 @@ def closure_ray_candidate(node_a, node_b, assembly, source_ray_sign, target_ray_
     intersection = add(node_a.coordinate, scale(direction_a, source_parameter))
     record["intersection"] = list(intersection)
     record["distance_measure"] = float(distance(node_a.coordinate, intersection))
-    if not boundary_ok(intersection, assembly):
+    if closure_mode != UNBOUNDED_PERMISSIVE_CLOSURE_MODE and not boundary_ok(intersection, assembly):
         record["rejection_reason"] = "intersection_outside_bounds"
         return record
     existing_hub = next(
@@ -280,37 +365,64 @@ def closure_ray_candidate(node_a, node_b, assembly, source_ray_sign, target_ray_
         if (
             assembly.member_between(node_a.node_id, existing_hub.node_id) is not None
             or assembly.member_between(node_b.node_id, existing_hub.node_id) is not None
-            or not segment_is_admissible(
+            or (
+                closure_mode == STRICT_CLOSURE_MODE
+                and not segment_is_admissible(
                 assembly,
                 node_a.node_id,
                 existing_hub.node_id,
                 node_a.coordinate,
                 existing_hub.coordinate,
                 tolerance,
+                )
             )
-            or not segment_is_admissible(
+            or (
+                closure_mode == STRICT_CLOSURE_MODE
+                and not segment_is_admissible(
                 assembly,
                 node_b.node_id,
                 existing_hub.node_id,
                 node_b.coordinate,
                 existing_hub.coordinate,
                 tolerance,
+                )
             )
         ):
             record["rejection_reason"] = "inadmissible_existing_hub_connection"
             return record
         record["existing_hub_node"] = existing_hub.node_id
         return record
-    if not connection_is_non_degenerate(node_a, node_b, assembly, intersection, tolerance):
+    if not connection_is_non_degenerate(
+        node_a,
+        node_b,
+        assembly,
+        intersection,
+        tolerance,
+        allow_crossings=closure_mode != STRICT_CLOSURE_MODE,
+    ):
         record["rejection_reason"] = "inadmissible_connection"
         return record
     return record
 
 
-def connect_two_forces(node_a, node_b, assembly, intersection, source_ray_sign=1, target_ray_sign=1):
+def connect_two_forces(
+    node_a,
+    node_b,
+    assembly,
+    intersection,
+    source_ray_sign=1,
+    target_ray_sign=1,
+    closure_mode=STRICT_CLOSURE_MODE,
+):
     temp_a = get_temp_force(node_a)
     temp_b = get_temp_force(node_b)
-    if temp_a is None or temp_b is None or not connection_is_non_degenerate(node_a, node_b, assembly, intersection):
+    if temp_a is None or temp_b is None or not connection_is_non_degenerate(
+        node_a,
+        node_b,
+        assembly,
+        intersection,
+        allow_crossings=closure_mode != STRICT_CLOSURE_MODE,
+    ):
         return False
     connector_a = unit(sub(intersection, node_a.coordinate))
     connector_b = unit(sub(intersection, node_b.coordinate))
@@ -362,6 +474,7 @@ def connect_two_forces_at_existing_hub(
     assembly,
     source_ray_sign=1,
     target_ray_sign=1,
+    closure_mode=STRICT_CLOSURE_MODE,
 ):
     """Resolve two active fronts into an existing third node."""
     if hub.node_id in {node_a.node_id, node_b.node_id}:
@@ -376,6 +489,7 @@ def connect_two_forces_at_existing_hub(
         assembly,
         source_ray_sign,
         target_ray_sign,
+        closure_mode=closure_mode,
     )
     if candidate.get("existing_hub_node") != hub.node_id or candidate["rejection_reason"] is not None:
         return False
@@ -436,7 +550,13 @@ def connect_two_forces_at_existing_hub(
     return True
 
 
-def can_resolve_two_forces(assembly, tolerance=CONNECTION_TOLERANCE):
+def can_resolve_two_forces(
+    assembly,
+    tolerance=CONNECTION_TOLERANCE,
+    closure_mode=STRICT_CLOSURE_MODE,
+):
+    if closure_mode not in CLOSURE_MODES:
+        raise ValueError("unsupported closure mode: {0}".format(closure_mode))
     nodes = active_nodes(assembly)
     if len(nodes) != 2:
         return False
@@ -453,17 +573,24 @@ def can_resolve_two_forces(assembly, tolerance=CONNECTION_TOLERANCE):
     temp_b_dir = unit(temp_b.vector)
     if connector_dir is None or temp_a_dir is None or temp_b_dir is None:
         return False
-    if magnitude(add(temp_a.vector, temp_b.vector)) > tolerance:
+    if closure_mode == STRICT_CLOSURE_MODE and (
+        magnitude(add(temp_a.vector, temp_b.vector)) > tolerance
+        or abs(abs(dot(temp_a_dir, connector_dir)) - 1.0) > tolerance
+    ):
         return False
-    if abs(abs(dot(temp_a_dir, connector_dir)) - 1.0) > tolerance:
+    if closure_mode != UNBOUNDED_PERMISSIVE_CLOSURE_MODE and not boundary_ok(node_a.coordinate, assembly):
         return False
-    if not segment_is_admissible(assembly, node_a.node_id, node_b.node_id, node_a.coordinate, node_b.coordinate, tolerance):
+    if closure_mode != UNBOUNDED_PERMISSIVE_CLOSURE_MODE and not boundary_ok(node_b.coordinate, assembly):
+        return False
+    if closure_mode == STRICT_CLOSURE_MODE and not segment_is_admissible(
+        assembly, node_a.node_id, node_b.node_id, node_a.coordinate, node_b.coordinate, tolerance
+    ):
         return False
     return True
 
 
-def resolve_two_forces(assembly):
-    if not can_resolve_two_forces(assembly):
+def resolve_two_forces(assembly, closure_mode=STRICT_CLOSURE_MODE):
+    if not can_resolve_two_forces(assembly, closure_mode=closure_mode):
         return False
     node_a, node_b = active_nodes(assembly)
     temp_a = get_temp_force(node_a)

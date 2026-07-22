@@ -65,7 +65,8 @@ Known semantic gaps:
 
 - Support and reaction behavior needs stronger definition and validation.
 - Close-system behavior is incomplete across scenarios.
-- Some connect operations have provisional force-sign handling.
+- GDGS force-class geometry and Rule 4 compression actions are now explicit;
+  broader-rule parity and cross-scenario validation remain in progress.
 - GDGS force head/tail and global force-polygon conventions are documented as
   targets but not yet fully enforced.
 - Reactions are not yet initialized from applied loads and support directions
@@ -154,11 +155,17 @@ Work:
   require external force-polygon closure before claiming global equilibrium.
 - Treat reaction directions and reaction-angle ranges as versioned
   problem/benchmark parameters.
-- Resolve or explicitly bound force-sign behavior in connect operations.
+- Validate the implemented force-sign behavior across Rule 4, Rule 5, and
+  Rule 6 reference fixtures and multiple scenarios.
 - Improve close-system behavior without adding benchmark-only grammar rules.
 - Record accepted and rejected actions with machine-readable rejection reasons.
 - Enforce or diagnose domain bounds, crossings, duplicate nodes, and duplicate
   members.
+- Retain strict Rule 6 as production behavior. The 100-seed closure-parity
+  experiment showed that an unbounded GDGS-like front-consumption envelope produces 86%
+  residual equilibrium but 0% verified terminal completion, whereas
+  strict entropy-convergent guidance at generation count 3 produces 17%
+  verified completion without weakening force or geometry checks.
 - Add focused regression tests for each semantic decision.
 
 Exit gate:
