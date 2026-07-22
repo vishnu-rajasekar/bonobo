@@ -15,6 +15,7 @@ from morph_engine.vector_gs_kernel_v1.model import Member
 from morph_engine.vector_gs_kernel_v1.model import Node
 from morph_engine.vector_gs_kernel_v1.model import NodeType
 from morph_engine.vector_gs_kernel_v1.metrics import compute_kernel_metrics
+from morph_engine.vector_gs_kernel_v1.geometry import distance
 from morph_engine.vector_gs_kernel_v1.export import export_run
 from morph_engine.vector_gs_kernel_v1.operators import connect_two_forces
 from morph_engine.vector_gs_kernel_v1.operators import connect_two_forces_at_existing_hub
@@ -1588,6 +1589,115 @@ def test_weighted_stochastic_guidance_preserves_negative_score_ordering():
     ).select({}, proposals, __import__("random").Random(0))
 
     assert selected.proposal_id == "better"
+
+
+def test_phase_eight_single_goals_share_contract_and_declared_invariances():
+    from copy import deepcopy
+    from math import cos, pi, sin
+    from morph_engine.vector_gs_kernel_v1.guidance import (
+        CrossingAvoidanceGoal, DesignDomainGoal, NodeAngleRangeGoal,
+        NodeValenceRangeGoal, TotalLoadPathGoal,
+    )
+
+    assembly, _ = VectorGSKernelV1(seed=3).run(
+        make_default_cantilever_scenario(), max_steps=12
+    )
+    diagonal = sum(
+        (assembly.boundary["max"][i] - assembly.boundary["min"][i]) ** 2
+        for i in range(2)
+    ) ** 0.5
+    goals = [NodeAngleRangeGoal(), CrossingAvoidanceGoal(),
+             TotalLoadPathGoal(diagonal), NodeValenceRangeGoal(),
+             DesignDomainGoal(assembly.boundary)]
+    required = {"value_before", "predicted_value_after", "delta", "violation", "explanation"}
+    assert all(set(goal.evaluate_state(assembly)) == required for goal in goals)
+
+    transformed = deepcopy(assembly)
+    mapping = {node.node_id: "opaque-{0}".format(index)
+               for index, node in enumerate(reversed(transformed.nodes))}
+    for node in transformed.nodes:
+        node.node_id = mapping[node.node_id]
+        x, y, z = node.coordinate
+        node.coordinate = [cos(pi/3)*x-sin(pi/3)*y+8.0,
+                           sin(pi/3)*x+cos(pi/3)*y-4.0, z]
+    for member in transformed.members:
+        member.start_node = mapping[member.start_node]
+        member.end_node = mapping[member.end_node]
+    invariant_goals = [NodeAngleRangeGoal(), CrossingAvoidanceGoal(),
+                       TotalLoadPathGoal(diagonal), NodeValenceRangeGoal()]
+    for source, changed in zip(goals[:4], invariant_goals):
+        assert changed.evaluate_state(transformed)["value_before"] == pytest.approx(
+            source.evaluate_state(assembly)["value_before"]
+        )
+
+    translated = deepcopy(assembly)
+    for node in translated.nodes:
+        node.coordinate = [node.coordinate[0] + 8.0,
+                           node.coordinate[1] - 4.0, node.coordinate[2]]
+    translated_boundary = {
+        key: [point[0] + 8.0, point[1] - 4.0, point[2]]
+        for key, point in assembly.boundary.items()
+    }
+    assert DesignDomainGoal(translated_boundary).evaluate_state(translated)[
+        "value_before"
+    ] == pytest.approx(DesignDomainGoal(assembly.boundary).evaluate_state(assembly)[
+        "value_before"
+    ])
+
+    rotated = deepcopy(assembly)
+    for node in rotated.nodes:
+        x, y, z = node.coordinate
+        node.coordinate = [-y, x, z]
+    rotated_corners = [
+        [-point[1], point[0], point[2]]
+        for point in assembly.boundary.values()
+    ]
+    rotated_boundary = {
+        "min": [min(point[i] for point in rotated_corners) for i in range(3)],
+        "max": [max(point[i] for point in rotated_corners) for i in range(3)],
+    }
+    assert DesignDomainGoal(rotated_boundary).evaluate_state(rotated)[
+        "value_before"
+    ] == pytest.approx(DesignDomainGoal(assembly.boundary).evaluate_state(assembly)[
+        "value_before"
+    ])
+
+    scaled = deepcopy(assembly)
+    for node in scaled.nodes:
+        node.coordinate = [5.0 * value for value in node.coordinate]
+    scaled_boundary = {key: [5.0 * value for value in point]
+                       for key, point in assembly.boundary.items()}
+    scaled_goals = [NodeAngleRangeGoal(), CrossingAvoidanceGoal(),
+                    TotalLoadPathGoal(5.0 * diagonal), NodeValenceRangeGoal(),
+                    DesignDomainGoal(scaled_boundary)]
+    for source, changed in zip(goals, scaled_goals):
+        assert changed.evaluate_state(scaled)["value_before"] == pytest.approx(
+            source.evaluate_state(assembly)["value_before"]
+        )
+
+
+def test_total_load_path_is_force_weighted_normalized_and_distinct_from_length():
+    from morph_engine.vector_gs_kernel_v1.guidance import TotalLoadPathGoal
+    assembly, _ = VectorGSKernelV1(seed=3).run(
+        make_default_cantilever_scenario(), max_steps=12
+    )
+    diagonal = sum((assembly.boundary["max"][i] - assembly.boundary["min"][i]) ** 2
+                   for i in range(2)) ** 0.5
+    goal = TotalLoadPathGoal(diagonal)
+    value = goal.evaluate_state(assembly)["value_before"]
+    applied = sum(force.magnitude for node in assembly.nodes for force in node.forces
+                  if force.kind == "applied")
+    nodes = {node.node_id: node.coordinate for node in assembly.nodes}
+    expected = sum(
+        distance(nodes[member.start_node], nodes[member.end_node]) * member.force.magnitude
+        for member in assembly.members if member.force is not None
+    ) / (diagonal * applied)
+    material_length = sum(
+        distance(nodes[member.start_node], nodes[member.end_node])
+        for member in assembly.members
+    )
+    assert value == pytest.approx(expected)
+    assert value != pytest.approx(material_length / diagonal)
 
 
 def test_closure_selection_routes_feasible_proposals_through_active_policy():

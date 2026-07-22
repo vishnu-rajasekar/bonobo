@@ -1,5 +1,6 @@
 from copy import deepcopy
 from collections import Counter
+from time import perf_counter
 
 from .engine import GDGS_NODE_RULE_UNIFORM_POLICY_ID
 from .engine import VectorGSKernelV1
@@ -9,6 +10,8 @@ from .guidance import HARD_CONSTRAINT_MASK
 from .guidance import WEIGHTED_STOCHASTIC_SCORE
 from .guidance import GuidanceEngine
 from .guidance import MemberLengthGoal
+from .guidance import CrossingAvoidanceGoal, DesignDomainGoal, NodeAngleRangeGoal
+from .guidance import NodeValenceRangeGoal, TotalLoadPathGoal
 from .scenarios import make_default_cantilever_scenario
 
 
@@ -17,6 +20,54 @@ DEFAULT_POLICY_ID = GDGS_NODE_RULE_UNIFORM_POLICY_ID
 MEMBER_LENGTH_STRATEGIES = (
     "neutral", "hard_mask", "soft_greedy", "soft_stochastic",
 )
+
+SINGLE_GOAL_IDS = ("angle", "crossing", "load-path", "valence", "domain")
+
+
+def make_single_goal(goal_id, assembly):
+    characteristic = max(1e-12, sum((assembly.boundary["max"][i]-assembly.boundary["min"][i])**2 for i in range(2))**0.5)
+    goals = {
+        "angle": NodeAngleRangeGoal(25.0, 155.0),
+        "crossing": CrossingAvoidanceGoal(hard=True),
+        "load-path": TotalLoadPathGoal(characteristic),
+        "valence": NodeValenceRangeGoal(1, 4),
+        "domain": DesignDomainGoal(assembly.boundary, hard=True),
+    }
+    if goal_id not in goals: raise ValueError("unsupported single goal: {0}".format(goal_id))
+    return goals[goal_id]
+
+
+class _SingleGoalPolicy:
+    def __init__(self, assembly, neutral_policy, goal_id):
+        self.assembly = assembly; self.neutral_policy = neutral_policy; self.goal_id = goal_id
+        self.engine = GuidanceEngine([make_single_goal(goal_id, assembly)], GREEDY_SCORE)
+    def select(self, state, feasible_proposals, rng):
+        selected = self.engine.select(self.assembly, feasible_proposals, rng)
+        self.last_explanation = {"policy_id": "single_goal_{0}_v1".format(self.goal_id), **deepcopy(self.engine.last_trace)}
+        return selected
+
+
+def run_single_goal_episode(*, seed, goal_id=None, evaluation_goal_id=None,
+                            max_steps=12, scenario_builder=None):
+    assembly=(scenario_builder or make_default_cantilever_scenario)()
+    kernel=VectorGSKernelV1(seed=int(seed), policy_id=DEFAULT_POLICY_ID)
+    comparator_id = goal_id or "neutral"
+    if goal_id is not None: kernel.policy=_SingleGoalPolicy(assembly,kernel.policy,goal_id)
+    started = perf_counter()
+    final,trace=kernel.run(assembly,max_steps=int(max_steps)); elapsed = perf_counter() - started
+    metrics=compute_kernel_metrics(final,trace=trace)
+    evaluated_goal_id = evaluation_goal_id if evaluation_goal_id is not None else goal_id
+    goal = None if evaluated_goal_id is None else make_single_goal(evaluated_goal_id, final)
+    goal_result = None if goal is None else goal.evaluate_state(final)
+    return {"phase_id":"phase-08","seed":int(seed),"comparator_id":comparator_id,
+            "problem_id":assembly.metadata.get("problem_id","kernel_scenario"),"step_budget":int(max_steps),
+            "termination_reason":final.metadata.get("termination_reason"),"runtime_seconds":elapsed,"metrics":{
+                "completion":bool(metrics.get("benchmark_complete")),"validity":bool(metrics.get("benchmark_validity",{}).get("geometrically_valid")),
+                "dead_end":final.metadata.get("termination_reason") not in ("equilibrium_reached","completed"),
+                "diversity_signature":metrics.get("topology_signature"),
+                "total_load_path_efficiency": make_single_goal("load-path", final).evaluate_state(final)["value_before"],
+                "crossing_count":metrics["crossing_count"],"valence_mean":metrics["valence_stats"]["mean"],
+                "goal_response":goal_result},"trace":list(trace),"assembly":final.to_data()}
 
 
 class _MemberLengthPolicy:

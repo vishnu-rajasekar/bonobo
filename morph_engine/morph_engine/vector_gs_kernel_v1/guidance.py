@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from math import acos
+
 from .geometry import distance
 
 
@@ -87,6 +89,144 @@ class MemberLengthGoal(GoalModule):
                 "delta": before - after,
                 "violation": self.hard and any(value > self.maximum_length for value in added),
                 "explanation": "proposal member lengths normalized by declared L_max"}
+
+
+def _segments(state):
+    nodes = {node.node_id: node.coordinate for node in state.nodes}
+    return [(nodes[item.start_node], nodes[item.end_node]) for item in state.members]
+
+
+def _added(proposal):
+    return list(getattr(proposal, "predicted_added_member_segments", None) or ())
+
+
+def _penalty_result(before, after, hard, explanation):
+    return {"value_before": before, "predicted_value_after": after,
+            "delta": before - after, "violation": bool(hard and after > 0.0),
+            "explanation": explanation}
+
+
+class NodeAngleRangeGoal(GoalModule):
+    goal_id = "node_angle_range_v1"
+    units = "degrees"
+    normalization = "angular deviation divided by 180 degrees"
+
+    def __init__(self, minimum_degrees=25.0, maximum_degrees=155.0, hard=False, weight=1.0):
+        if not 0.0 <= minimum_degrees <= maximum_degrees <= 180.0:
+            raise ValueError("angle bounds must lie in [0, 180]")
+        self.minimum_degrees, self.maximum_degrees = float(minimum_degrees), float(maximum_degrees)
+        self.hard, self.weight = bool(hard), float(weight)
+
+    def _penalty(self, segments):
+        incident = {}
+        for a, b in segments:
+            incident.setdefault(tuple(a), []).append(tuple(b))
+            incident.setdefault(tuple(b), []).append(tuple(a))
+        penalty = 0.0
+        for origin, ends in incident.items():
+            vectors = [[end[i] - origin[i] for i in range(3)] for end in ends]
+            for index, first in enumerate(vectors):
+                for second in vectors[index + 1:]:
+                    denominator = distance((0, 0, 0), first) * distance((0, 0, 0), second)
+                    if denominator <= 1e-12:
+                        continue
+                    angle = acos(max(-1.0, min(1.0, sum(a*b for a, b in zip(first, second)) / denominator))) * 180.0 / 3.141592653589793
+                    penalty += max(0.0, self.minimum_degrees-angle, angle-self.maximum_degrees) / 180.0
+        return penalty
+
+    def evaluate_state(self, state):
+        value = self._penalty(_segments(state))
+        return _penalty_result(value, value, self.hard, "node-angle range; degrees normalized by 180")
+
+    def evaluate_proposal(self, state, proposal):
+        base = _segments(state); before = self._penalty(base)
+        return _penalty_result(before, self._penalty(base + _added(proposal)), self.hard,
+                               "predicted node-angle range; degrees normalized by 180")
+
+
+def _orientation(a, b, c):
+    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+
+
+def _proper_cross(first, second, tolerance=1e-12):
+    a, b = first; c, d = second
+    if any(distance(x, y) <= tolerance for x in first for y in second):
+        return False
+    return (_orientation(a, b, c) * _orientation(a, b, d) < -tolerance and
+            _orientation(c, d, a) * _orientation(c, d, b) < -tolerance)
+
+
+class CrossingAvoidanceGoal(GoalModule):
+    goal_id = "crossing_avoidance_v1"; units = "crossings"
+    normalization = "crossing pairs divided by max(1, member-pair count)"
+    def __init__(self, hard=True, weight=1.0): self.hard, self.weight = bool(hard), float(weight)
+    def _penalty(self, segments):
+        pairs = len(segments)*(len(segments)-1)/2.0
+        return sum(_proper_cross(a, b) for i, a in enumerate(segments) for b in segments[i+1:]) / max(1.0, pairs)
+    def evaluate_state(self, state):
+        value=self._penalty(_segments(state)); return _penalty_result(value,value,self.hard,"normalized proper 2D member crossings")
+    def evaluate_proposal(self,state,proposal):
+        base=_segments(state); return _penalty_result(self._penalty(base),self._penalty(base+_added(proposal)),self.hard,"predicted normalized proper 2D member crossings")
+
+
+class TotalLoadPathGoal(GoalModule):
+    goal_id="total_load_path_v1"; units="dimensionless force-distance"; normalization="sum(member length times axial-force magnitude) divided by characteristic length times total applied-load magnitude"
+    def __init__(self, characteristic_length, hard=False, weight=1.0):
+        if characteristic_length <= 0: raise ValueError("characteristic_length must be positive")
+        self.characteristic_length=float(characteristic_length); self.hard=bool(hard); self.weight=float(weight)
+    def _applied_load(self, state):
+        return sum(force.magnitude for node in state.nodes for force in node.forces
+                   if force.kind == "applied")
+    def _member_demand(self, state):
+        nodes = {node.node_id: node.coordinate for node in state.nodes}
+        return sum(distance(nodes[item.start_node], nodes[item.end_node]) *
+                   (0.0 if item.force is None else abs(float(item.force.magnitude)))
+                   for item in state.members)
+    def _value(self, state, added=()):
+        member_forces = [abs(float(item.force.magnitude)) for item in state.members
+                         if item.force is not None]
+        estimated_added_force = (sum(member_forces) / len(member_forces)
+                                 if member_forces else self._applied_load(state))
+        demand = self._member_demand(state) + sum(
+            distance(a, b) * estimated_added_force for a, b in added
+        )
+        denominator = self.characteristic_length * self._applied_load(state)
+        return demand / denominator if denominator > 1e-12 else 0.0
+    def evaluate_state(self,state):
+        value=self._value(state); return _penalty_result(value,value,False,"normalized total axial-force-distance demand; lower is more efficient")
+    def evaluate_proposal(self,state,proposal):
+        before=self._value(state); return _penalty_result(before,self._value(state,_added(proposal)),False,"predicted normalized axial-force-distance demand using the current mean member-force magnitude for added segments")
+
+
+class NodeValenceRangeGoal(GoalModule):
+    goal_id="node_valence_range_v1"; units="incident members"; normalization="integer valence deviation divided by declared maximum"
+    def __init__(self, minimum=1, maximum=4, hard=False, weight=1.0):
+        if minimum < 0 or maximum < minimum: raise ValueError("invalid valence bounds")
+        self.minimum,self.maximum=int(minimum),int(maximum); self.hard,self.weight=bool(hard),float(weight)
+    def _value(self, segments):
+        counts={}
+        for a,b in segments:
+            counts[tuple(a)]=counts.get(tuple(a),0)+1; counts[tuple(b)]=counts.get(tuple(b),0)+1
+        return sum(max(0,self.minimum-v,v-self.maximum)/float(max(1,self.maximum)) for v in counts.values())
+    def evaluate_state(self,state):
+        value=self._value(_segments(state)); return _penalty_result(value,value,self.hard,"normalized node-valence range deviation")
+    def evaluate_proposal(self,state,proposal):
+        base=_segments(state); return _penalty_result(self._value(base),self._value(base+_added(proposal)),self.hard,"predicted normalized node-valence range deviation")
+
+
+class DesignDomainGoal(GoalModule):
+    goal_id="design_domain_v1"; units="dimensionless distance"; normalization="coordinate exceedance divided by declared domain diagonal"
+    def __init__(self, bounds, hard=True, weight=1.0):
+        self.bounds={key: tuple(map(float,value)) for key,value in bounds.items()}; self.hard,self.weight=bool(hard),float(weight)
+        self.diagonal=distance(self.bounds["min"],self.bounds["max"])
+        if self.diagonal <= 0: raise ValueError("design domain must have positive diagonal")
+    def _value(self, segments):
+        points={tuple(point) for segment in segments for point in segment}
+        return sum(sum(max(0.0,self.bounds["min"][i]-p[i],p[i]-self.bounds["max"][i]) for i in range(3))/self.diagonal for p in points)
+    def evaluate_state(self,state):
+        value=self._value(_segments(state)); return _penalty_result(value,value,self.hard,"2D design-domain exceedance normalized by domain diagonal")
+    def evaluate_proposal(self,state,proposal):
+        base=_segments(state); return _penalty_result(self._value(base),self._value(base+_added(proposal)),self.hard,"predicted 2D design-domain exceedance normalized by domain diagonal")
 
 
 def _validate_result(result):

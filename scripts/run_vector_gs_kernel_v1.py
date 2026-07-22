@@ -10,6 +10,7 @@ import time
 import math
 import zlib
 from collections import Counter
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
@@ -26,6 +27,9 @@ from morph_engine.vector_gs_kernel_v1.export import export_batch_summary
 from morph_engine.vector_gs_kernel_v1.experiments import DEFAULT_POLICY_ID
 from morph_engine.vector_gs_kernel_v1.experiments import run_kernel_batch
 from morph_engine.vector_gs_kernel_v1.experiments import run_member_length_episode
+from morph_engine.vector_gs_kernel_v1.experiments import run_single_goal_episode
+from morph_engine.vector_gs_kernel_v1.experiments import make_single_goal
+from morph_engine.vector_gs_kernel_v1.engine import VectorGSKernelV1
 from morph_engine.vector_gs_kernel_v1.rules import RuleParameterConfiguration
 from morph_engine.vector_gs_kernel_v1.rules import default_rules
 from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_scenario
@@ -34,6 +38,9 @@ from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_s
 ENTROPY_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_entropy_v1"
 NEUTRAL_PRIOR_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_neutral_prior_v1"
 MEMBER_LENGTH_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_member_length_v1"
+SINGLE_GOAL_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_single_goals_v1"
+PHASE_08_BASELINE = "e5a65c65c128dc6bfc670ce8f88825d8b6a4b8dc"
+SINGLE_GOAL_IDS = ("angle", "crossing", "load-path", "valence", "domain")
 PHASE_07_BASELINE = "1951fb4ecfc0f19fb715f26b464fc37cdae1d64a"
 MEMBER_LENGTH_STRATEGIES = ("neutral", "hard_mask", "soft_greedy", "soft_stochastic")
 NEUTRAL_POLICY_IDS = (
@@ -57,7 +64,7 @@ def _write_json(path, payload):
 
 def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-02",
                         seed=None, completion=None, pixels=None, viewport=None, write=True,
-                        maximum_length=None):
+                        maximum_length=None, goal_annotation=None):
     assembly = transition["assembly_after"]
     nodes = {node["node_id"]: node for node in assembly["nodes"]}
     width, height = 1200, 750
@@ -165,6 +172,77 @@ def _entropy_screenshot(path, transition, entropy_name, extent, *, phase="PHASE-
             end = (round(x + vx / magnitude * 55), round(y - vy / magnitude * 55))
             line((x, y), end, colors[force_colors[force["kind"]]], 3)
             dot(end[0], end[1], colors[force_colors[force["kind"]]], 6)
+    if goal_annotation == "domain":
+        boundary = assembly["boundary"]
+        lower = project(boundary["min"])
+        upper = project(boundary["max"])
+        corners = ((lower[0], lower[1]), (upper[0], lower[1]),
+                   (upper[0], upper[1]), (lower[0], upper[1]))
+        for index, corner in enumerate(corners):
+            line(corner, corners[(index + 1) % len(corners)], colors["#E69F00"], 2)
+        label("DESIGN DOMAIN", corners[3][0] + 6, corners[3][1] + 6, 1)
+    elif goal_annotation == "angle":
+        incident = {}
+        for member in assembly["members"]:
+            incident.setdefault(member["start_node"], []).append(member["end_node"])
+            incident.setdefault(member["end_node"], []).append(member["start_node"])
+        node_id = next((key for key, values in incident.items() if len(values) >= 2), None)
+        if node_id is not None:
+            center = project(nodes[node_id]["coordinate"])
+            for other_id in incident[node_id][:2]:
+                other = project(nodes[other_id]["coordinate"])
+                length = max(math.hypot(other[0] - center[0], other[1] - center[1]), 1.0)
+                end = (round(center[0] + 35 * (other[0] - center[0]) / length),
+                       round(center[1] + 35 * (other[1] - center[1]) / length))
+                line(center, end, colors["#E69F00"], 1)
+            dot(center[0], center[1], colors["#E69F00"], 6)
+        label("ANGLE RANGE 25-155 DEG", view_x + 20, view_y + 58, 1)
+    elif goal_annotation == "crossing":
+        def intersection(first, second):
+            a, b = first; c, d = second
+            denominator = ((a[0] - b[0]) * (c[1] - d[1]) -
+                           (a[1] - b[1]) * (c[0] - d[0]))
+            if denominator == 0:
+                return None
+            t = ((a[0] - c[0]) * (c[1] - d[1]) -
+                 (a[1] - c[1]) * (c[0] - d[0])) / denominator
+            u = -((a[0] - b[0]) * (a[1] - c[1]) -
+                  (a[1] - b[1]) * (a[0] - c[0])) / denominator
+            if 0.0 < t < 1.0 and 0.0 < u < 1.0:
+                return (round(a[0] + t * (b[0] - a[0])),
+                        round(a[1] + t * (b[1] - a[1])))
+            return None
+        segments = [
+            (project(nodes[member["start_node"]]["coordinate"]),
+             project(nodes[member["end_node"]]["coordinate"]))
+            for member in assembly["members"]
+        ]
+        crossings = []
+        for first_index, first in enumerate(segments):
+            for second in segments[first_index + 1:]:
+                point = intersection(first, second)
+                if point is not None:
+                    crossings.append(point)
+                    dot(point[0], point[1], colors["#E69F00"], 7)
+        label("CROSSINGS {0}".format(len(crossings)), view_x + 20, view_y + 58, 1)
+    elif goal_annotation == "load-path":
+        label("LOAD PATH  FORCE X LENGTH", view_x + 20, view_y + 58, 1)
+        dimension_y = view_y + view_height - 18
+        line((view_x + 45, dimension_y), (view_x + view_width - 45, dimension_y),
+             colors["#E69F00"], 1)
+        line((view_x + 45, dimension_y - 5), (view_x + 45, dimension_y + 5),
+             colors["#E69F00"], 1)
+        line((view_x + view_width - 45, dimension_y - 5),
+             (view_x + view_width - 45, dimension_y + 5), colors["#E69F00"], 1)
+    elif goal_annotation == "valence":
+        counts = {node_id: 0 for node_id in nodes}
+        for member in assembly["members"]:
+            counts[member["start_node"]] += 1
+            counts[member["end_node"]] += 1
+        for node_id, count in counts.items():
+            x, y = project(nodes[node_id]["coordinate"])
+            dot(x, y, colors["#E69F00"] if not 1 <= count <= 4 else colors["#222222"], 6)
+        label("VALENCE RANGE 1-4", view_x + 20, view_y + 58, 1)
     annotation = "{0} | policy {1} | seed {2} | completion {3} | entropy {4} | force classes T/C/L/R/TF".format(
         phase.lower(), entropy_name, seed, completion, transition.get("entropy_class", "none")
     )
@@ -1131,6 +1209,166 @@ def _verify_member_length_manifest(manifest_path):
     print({"verified_experiment_manifest": str(manifest_path), "determinism_passed": True})
 
 
+def _single_goal_invariance_results():
+    source, _ = VectorGSKernelV1(seed=3).run(
+        make_default_cantilever_scenario(), max_steps=12
+    )
+    variants = {}
+
+    relabeled = deepcopy(source)
+    mapping = {node.node_id: "opaque-{0}".format(index)
+               for index, node in enumerate(reversed(relabeled.nodes))}
+    for node in relabeled.nodes:
+        node.node_id = mapping[node.node_id]
+    for member in relabeled.members:
+        member.start_node = mapping[member.start_node]
+        member.end_node = mapping[member.end_node]
+    variants["node_relabel"] = relabeled
+
+    translated = deepcopy(source)
+    for node in translated.nodes:
+        node.coordinate = [node.coordinate[0] + 8.0,
+                           node.coordinate[1] - 4.0, node.coordinate[2]]
+    translated.boundary = {
+        key: [point[0] + 8.0, point[1] - 4.0, point[2]]
+        for key, point in source.boundary.items()
+    }
+    variants["translation"] = translated
+
+    rotated = deepcopy(source)
+    for node in rotated.nodes:
+        x, y, z = node.coordinate
+        node.coordinate = [-y, x, z]
+    corners = [[-point[1], point[0], point[2]]
+               for point in source.boundary.values()]
+    rotated.boundary = {
+        "min": [min(point[i] for point in corners) for i in range(3)],
+        "max": [max(point[i] for point in corners) for i in range(3)],
+    }
+    variants["rotation"] = rotated
+
+    scaled = deepcopy(source)
+    for node in scaled.nodes:
+        node.coordinate = [5.0 * value for value in node.coordinate]
+    scaled.boundary = {key: [5.0 * value for value in point]
+                       for key, point in source.boundary.items()}
+    variants["scale"] = scaled
+
+    checks = []
+    for goal_id in SINGLE_GOAL_IDS:
+        reference = make_single_goal(goal_id, source).evaluate_state(source)["value_before"]
+        results = {}
+        for transform, assembly in variants.items():
+            observed = make_single_goal(goal_id, assembly).evaluate_state(assembly)["value_before"]
+            results[transform] = math.isclose(reference, observed, rel_tol=1e-9, abs_tol=1e-12)
+        checks.append({"goal_id":goal_id, **results,
+                       "scale_scope":"normalized descriptor" if goal_id in ("load-path","domain") else "dimensionless or angular descriptor",
+                       "classification":"pass" if all(results.values()) else "limitation",
+                       "evidence":"executed seed-3 state descriptor comparisons; domain rotation is a 90-degree planar rotation with its declared bounds transformed consistently"})
+    return checks
+
+
+def _generate_single_goal_experiment(output_dir):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    seeds=list(range(100)); budget=12
+    prereg={"phase_id":"phase-08","seeds":seeds,"step_budget":budget,"paired_neutral":"neutral",
+            "goal_order":list(SINGLE_GOAL_IDS),"no_combined_goals":True,"vector_backend_dimension":"2D",
+            "goals":[
+                {"goal_id":"angle","units":"degrees","normalization":"deviation/180","behavior":"soft","bounds":[25,155]},
+                {"goal_id":"crossing","units":"crossings","normalization":"crossing/member pairs","behavior":"hard"},
+                {"goal_id":"load-path","units":"dimensionless force-distance","normalization":"sum(member length * axial-force magnitude)/(domain diagonal * total applied-load magnitude)","behavior":"soft"},
+                {"goal_id":"valence","units":"incident members","normalization":"deviation/maximum","behavior":"soft","bounds":[1,4]},
+                {"goal_id":"domain","units":"dimensionless distance","normalization":"exceedance/domain diagonal","behavior":"hard"}]}
+    _write_json(output_dir/"preregistered-goal-configurations.json",prereg)
+    rows=[]; run_files=[]; neutral_by_goal={}
+    for goal in SINGLE_GOAL_IDS:
+        neutral_by_goal[goal] = {
+            seed: run_single_goal_episode(seed=seed, goal_id=None,
+                                          evaluation_goal_id=goal, max_steps=budget)
+            for seed in seeds
+        }
+    for comparator in SINGLE_GOAL_IDS:
+        for seed in seeds:
+            row=run_single_goal_episode(seed=seed,goal_id=comparator,max_steps=budget)
+            row["paired_neutral"] = neutral_by_goal[comparator][seed]
+            relative="runs/{0}/seed-{1:03d}.json".format(comparator,seed); _write_json(output_dir/relative,row)
+            rows.append(row); run_files.append({"path":"experiments/vector_gs_single_goals_v1/"+relative,"sha256":_sha256(output_dir/relative),"seed":seed,"comparator_id":comparator})
+    by={(row["comparator_id"],row["seed"]):row for row in rows}; effects=[]
+    for goal in SINGLE_GOAL_IDS:
+        baseline = neutral_by_goal[goal]
+        numeric_metrics = ("completion", "validity", "dead_end",
+                           "total_load_path_efficiency", "crossing_count", "valence_mean")
+        for metric in numeric_metrics + ("runtime_seconds", "goal_response"):
+            def value(record):
+                if metric == "runtime_seconds":
+                    return record["runtime_seconds"]
+                if metric == "goal_response":
+                    return record["metrics"]["goal_response"]["value_before"]
+                return record["metrics"][metric]
+            diffs=[float(value(by[(goal,s)]))-float(value(baseline[s])) for s in seeds]
+            mean=_mean(diffs); sd=math.sqrt(sum((x-mean)**2 for x in diffs)/99.0); se=sd/10.0
+            effects.append({"goal_id":goal,"baseline_id":"neutral","metric":metric,"paired_n":100,"mean_difference":mean,
+                            "confidence_interval_95":[mean-1.984*se,mean+1.984*se],"paired_standardized_effect":mean/sd if sd else 0.0})
+        disagreements = [int(by[(goal, s)]["metrics"]["diversity_signature"] !=
+                             baseline[s]["metrics"]["diversity_signature"])
+                         for s in seeds]
+        rate = _mean(disagreements)
+        se = math.sqrt(rate * (1.0 - rate) / 100.0)
+        effects.append({"goal_id":goal,"baseline_id":"neutral","metric":"diversity","paired_n":100,
+                        "analysis_kind":"paired_topology_disagreement","paired_disagreement_rate":rate,
+                        "confidence_interval_95":[max(0.0,rate-1.984*se),min(1.0,rate+1.984*se)],
+                        "effect_size":{"name":"paired_disagreement_rate","value":rate}})
+    _write_json(output_dir/"per-goal-paired-results.json",{"phase_id":"phase-08","method":"matched seed paired differences with 95% t intervals","effects":effects})
+    _write_json(output_dir/"failures-dead-ends.json",{"phase_id":"phase-08","omission_policy":"none","records":[{"seed":r["seed"],"comparator_id":r["comparator_id"],"termination_reason":r["termination_reason"]} for r in rows if r["metrics"]["dead_end"] or not r["metrics"]["validity"]]})
+    invariance={"phase_id":"phase-08","method":"executed descriptor comparisons on a generated seed-3 assembly","checks":_single_goal_invariance_results()}
+    _write_json(output_dir/"invariance-report.json",invariance)
+    matrix=[]
+    for goal in SINGLE_GOAL_IDS:
+        matrix.append({"goal_id":goal,"side_effects":{metric:next(x for x in effects if x["goal_id"]==goal and x["metric"]==metric)["mean_difference"] for metric in ("completion","validity","dead_end","total_load_path_efficiency","crossing_count","valence_mean","runtime_seconds","goal_response")}})
+    _write_json(output_dir/"cross-goal-side-effect-matrix.json",{"phase_id":"phase-08","single_goal_only":True,"rows":matrix})
+    extent=(-1.5,5.0,-2.5,2.5)
+    neutral=neutral_by_goal["angle"][0]
+    for goal in SINGLE_GOAL_IDS:
+        pixels=bytearray([255,255,255]*1200*750)
+        _entropy_screenshot(output_dir/("goal-{0}-paired.png".format(goal)),{"assembly_after":neutral["assembly"],"rule":"final","active_front_count_before":0,"active_front_count_after":0},"neutral",extent,phase="PHASE-08",seed=0,completion=neutral["metrics"]["completion"],pixels=pixels,viewport=(0,0,600,750),write=False,goal_annotation=goal)
+        guided=by[(goal,0)]
+        _entropy_screenshot(output_dir/("goal-{0}-paired.png".format(goal)),{"assembly_after":guided["assembly"],"rule":"final","active_front_count_before":0,"active_front_count_after":0},goal,extent,phase="PHASE-08",seed=0,completion=guided["metrics"]["completion"],pixels=pixels,viewport=(600,0,600,750),write=True,goal_annotation=goal)
+    checks=[]
+    for comparator in SINGLE_GOAL_IDS:
+        rerun=run_single_goal_episode(seed=0,goal_id=comparator,max_steps=budget)
+        rerun["paired_neutral"]=run_single_goal_episode(seed=0,goal_id=None,evaluation_goal_id=comparator,max_steps=budget)
+        expected = deepcopy(by[(comparator,0)])
+        rerun.pop("runtime_seconds", None); expected.pop("runtime_seconds", None)
+        rerun["paired_neutral"].pop("runtime_seconds", None)
+        expected["paired_neutral"].pop("runtime_seconds", None)
+        checks.append({"comparator_id":comparator,"seed":0,"canonical_rerun_equal_excluding_runtime":rerun==expected})
+    preliminary=[p for p in output_dir.rglob("*") if p.is_file() and "runs/" not in p.relative_to(output_dir).as_posix() and p.name not in ("artifact-sha256.json","experiment_manifest.json")]
+    _write_json(output_dir/"artifact-sha256.json",{"phase_id":"phase-08","files":[{"path":"experiments/vector_gs_single_goals_v1/"+p.relative_to(output_dir).as_posix(),"sha256":_sha256(p)} for p in sorted(preliminary)]})
+    inventory=preliminary+[output_dir/"artifact-sha256.json"]
+    manifest={"phase_id":"phase-08","baseline_commit":PHASE_08_BASELINE,"seeds":seeds,"goal_ids":list(SINGLE_GOAL_IDS),"matched_seeds":True,
+              "determinism_passed":all(x["canonical_rerun_equal_excluding_runtime"] for x in checks),"determinism_checks":checks,"failure_handling":"All invalid, incomplete, and dead-end runs are retained without tuning or omission.",
+              "stop_conditions":[{"condition":"Any goal requires canonical face data or grammar redefinition.","triggered":False,"evidence":"all goals use graph and 2D geometry descriptors"},{"condition":"A goal cannot be normalized or explained consistently.","triggered":False,"evidence":"preregistered-goal-configurations.json"},{"condition":"Evidence for a goal is missing or nondeterministic.","triggered":False,"evidence":"canonical seed-0 reruns and complete matched manifest"}],
+              "run_files":run_files,"artifact_inventory":[{"path":"experiments/vector_gs_single_goals_v1/"+p.relative_to(output_dir).as_posix(),"sha256":_sha256(p)} for p in sorted(inventory)]}
+    _write_json(output_dir/"experiment_manifest.json",manifest); return manifest
+
+
+def _verify_single_goal_manifest(manifest_path):
+    manifest_path=Path(manifest_path); actual=json.loads(manifest_path.read_text())
+    if actual.get("phase_id")!="phase-08": raise SystemExit("unsupported experiment manifest")
+    for item in actual["run_files"]+actual["artifact_inventory"]:
+        relative=item["path"].split("vector_gs_single_goals_v1/",1)[1]; path=manifest_path.parent/relative
+        if not path.is_file() or _sha256(path)!=item["sha256"]: raise SystemExit("artifact mismatch: "+item["path"])
+    for comparator in SINGLE_GOAL_IDS:
+        expected=json.loads((manifest_path.parent/"runs"/comparator/"seed-000.json").read_text())
+        actual_run=run_single_goal_episode(seed=0,goal_id=comparator,max_steps=12)
+        actual_run["paired_neutral"]=run_single_goal_episode(seed=0,goal_id=None,evaluation_goal_id=comparator,max_steps=12)
+        actual_run.pop("runtime_seconds", None); expected.pop("runtime_seconds", None)
+        actual_run["paired_neutral"].pop("runtime_seconds", None)
+        expected["paired_neutral"].pop("runtime_seconds", None)
+        if actual_run!=expected: raise SystemExit("canonical rerun mismatch: "+comparator)
+    print({"verified_experiment_manifest":str(manifest_path),"determinism_passed":True})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the standalone vector graphic statics kernel.")
     parser.add_argument("--runs", type=int, default=3, help="Number of seeded episodes to run.")
@@ -1144,6 +1382,7 @@ def main():
     parser.add_argument("--generate-entropy-experiment", action="store_true")
     parser.add_argument("--generate-neutral-prior-experiment", action="store_true")
     parser.add_argument("--generate-member-length-experiment", action="store_true")
+    parser.add_argument("--generate-single-goal-experiment", action="store_true")
     parser.add_argument("--verify-experiment-manifest")
     parser.add_argument("--policy-id", default=DEFAULT_POLICY_ID, help="Policy label recorded in kernel artifacts.")
     parser.add_argument("--problem-id", default=None, help="Problem id recorded in kernel artifacts.")
@@ -1160,9 +1399,14 @@ def main():
             _verify_neutral_prior_manifest(args.verify_experiment_manifest)
         elif manifest.get("phase_id") == "phase-07":
             _verify_member_length_manifest(args.verify_experiment_manifest)
+        elif manifest.get("phase_id") == "phase-08":
+            _verify_single_goal_manifest(args.verify_experiment_manifest)
         else:
             _verify_entropy_manifest(args.verify_experiment_manifest)
         return
+    if args.generate_single_goal_experiment:
+        _generate_single_goal_experiment(SINGLE_GOAL_EXPERIMENT)
+        print({"single_goal_experiment":str(SINGLE_GOAL_EXPERIMENT)}); return
     if args.generate_member_length_experiment:
         _generate_member_length_experiment(MEMBER_LENGTH_EXPERIMENT)
         print({"member_length_experiment": str(MEMBER_LENGTH_EXPERIMENT)})
