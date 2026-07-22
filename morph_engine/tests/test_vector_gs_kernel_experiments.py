@@ -816,6 +816,135 @@ def test_phase_eight_single_goal_artifacts_are_paired_complete_and_hashed():
         assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
 
 
+def test_phase_nine_multiobjective_artifacts_report_partial_sensitivity_and_replay_contract():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_multiobjective_v1"
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    assert manifest["phase_id"] == "phase-09"
+    assert manifest["baseline_commit"] == "7c171c471bf8dd1116706fc3f83ddea03ef7e313"
+    assert manifest["strategy_ids"] == [
+        "neutral", "weighted_sum", "lexicographic", "hard_soft", "pareto_filter"]
+    assert manifest["seeds"] == list(range(100)) and manifest["matched_seeds"] is True
+    assert manifest["determinism_passed"] is True and len(manifest["run_files"]) == 500
+    assert all(item["comparator_id"] in manifest["strategy_ids"]
+               for item in manifest["run_files"])
+    assert {(item["comparator_id"], item["seed"]) for item in manifest["run_files"]} == {
+        (strategy, seed) for strategy in manifest["strategy_ids"] for seed in range(100)}
+    prereg = json.loads((root / "preregistered-strategy-weights.json").read_text())
+    assert prereg["frozen_before_batch"] is True
+    assert len(prereg["weighted_sum_grid"]) == 3
+    assert prereg["lexicographic_orderings"] == [["length", "load_path"],
+                                                  ["load_path", "length"]]
+    assert "none is universal" in prereg["non_universality_statement"]
+    sensitivity = json.loads((root / "weight-sensitivity.json").read_text())
+    assert sensitivity["post_hoc_selection"] is False
+    assert {(row["strategy_id"], row["variant_index"]) for row in sensitivity["results"]} == {
+        ("weighted_sum", 0), ("weighted_sum", 1), ("weighted_sum", 2),
+        ("lexicographic", 0), ("lexicographic", 1)}
+    assert all(row["n"] == row["paired_neutral_n"] == len(row["assigned_seeds"])
+               for row in sensitivity["results"])
+    for row in sensitivity["results"]:
+        assert row["assigned_seeds"] == [
+            seed for seed in range(100)
+            if seed % row["variant_count"] == row["variant_index"]
+        ]
+        assert {effect["metric"] for effect in row["paired_effects_vs_matched_neutral"]} == {
+            "member_length_objective", "total_load_path_objective",
+            "completion", "validity", "dead_end",
+        }
+    alternatives = json.loads((root / "pareto-alternatives.json").read_text())
+    assert len(alternatives["by_seed"]) == 100
+    assert alternatives["deduplication_identity"] == [
+        "member_length_objective", "total_load_path_objective", "topology_signature"]
+    for row in alternatives["by_seed"]:
+        assert row["verified_completed_alternative_count"] == len(
+            row["verified_completed_alternatives"])
+        assert row["admissible_incomplete_partial_outcome_count"] == len(
+            row["admissible_incomplete_partial_outcomes"])
+        for alternative in (row["verified_completed_alternatives"]
+                            + row["admissible_incomplete_partial_outcomes"]):
+            assert alternative["topology_signature"]
+            assert alternative["equivalent_run_evidence"]
+            assert all(evidence["run_path"].endswith(".json")
+                       and len(evidence["run_sha256"]) == 64
+                       for evidence in alternative["equivalent_run_evidence"])
+        completed_keys = {
+            (tuple(item["objectives"]), item["topology_signature"])
+            for item in row["verified_completed_alternatives"]
+        }
+        partial_keys = {
+            (tuple(item["objectives"]), item["topology_signature"])
+            for item in row["admissible_incomplete_partial_outcomes"]
+        }
+        assert len(completed_keys) == row["verified_completed_alternative_count"]
+        assert len(partial_keys) == row["admissible_incomplete_partial_outcome_count"]
+    uncertainty = json.loads((root / "paired-uncertainty.json").read_text())
+    assert "never pooled" in uncertainty["method"]
+    assert all(row["paired_n"] == len(row["assigned_seeds"])
+               and len(row["confidence_interval_95"]) == 2
+               for row in uncertainty["effects"])
+    failure = json.loads((root / "failure-manifest.json").read_text())
+    assert failure["evidence_classification"] == "negative_partial_structure_evidence"
+    assert failure["summary"] == {
+        "run_count": 500, "verified_completed_count": 1, "incomplete_count": 499,
+        "guided_run_count": 400, "guided_verified_completed_count": 0,
+        "guided_completion_rate": 0.0,
+    }
+    assert manifest["outcome_classification"] == "negative_partial_structure_evidence"
+    assert manifest["completion_summary"] == failure["summary"]
+    provenance = json.loads((root / "screenshot-provenance.json").read_text())
+    assert provenance["seed"] == 88
+    assert provenance["classification"] == "incomplete_partial_comparison"
+    assert len(provenance["panels"]) == 2
+    assert all(panel["completion"] is False for panel in provenance["panels"])
+    invariance = json.loads((root / "objective-invariance.json").read_text())
+    assert all(row["node_relabel"] and row["scale"] for row in invariance["checks"])
+    assert sum(row["path"].endswith("artifact-sha256.json")
+               for row in manifest["artifact_inventory"]) == 1
+    artifact_hashes = json.loads((root / "artifact-sha256.json").read_text())
+    assert not any(row["path"].endswith("artifact-sha256.json")
+                   for row in artifact_hashes["files"])
+    for item in manifest["run_files"] + manifest["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_multiobjective_v1/", 1)[1]
+        assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
+
+
+def test_phase_nine_pareto_policy_retains_feasible_alternatives_deterministically():
+    first = kernel_experiments.run_multiobjective_episode(seed=0, strategy_id="pareto_filter")
+    second = kernel_experiments.run_multiobjective_episode(seed=0, strategy_id="pareto_filter")
+    first.pop("runtime_seconds"); second.pop("runtime_seconds")
+    assert first == second
+    decisions = [entry["policy_decision"] for entry in first["trace"]
+                 if entry.get("policy_decision", {}).get("policy_id") == "multiobjective_pareto_filter_v1"]
+    assert decisions
+    assert all(decision["selected_proposal_id"] in decision["retained_alternative_ids"]
+               for decision in decisions if decision["selected_proposal_id"] is not None)
+    assert any(len(decision["retained_alternative_ids"]) > 1 for decision in decisions)
+
+
+def test_phase_nine_alternative_deduplication_uses_objectives_and_topology():
+    def row(length, load_path, topology, strategy):
+        return {
+            "comparator_id": strategy,
+            "metrics": {
+                "member_length_objective": length,
+                "total_load_path_objective": load_path,
+                "diversity_signature": topology,
+            },
+        }
+
+    rows = [
+        row(1.0, 2.0, "topology-a", "weighted_sum"),
+        row(1.0, 2.0, "topology-a", "lexicographic"),
+        row(1.0, 2.0, "topology-b", "hard_soft"),
+        row(1.0, 3.0, "topology-a", "pareto_filter"),
+    ]
+    retained = kernel_experiments.deduplicate_objective_topology_alternatives(rows)
+    assert retained == [rows[0], rows[2], rows[3]]
+    missing = row(1.0, 2.0, None, "neutral")
+    with pytest.raises(ValueError, match="topology signature"):
+        kernel_experiments.deduplicate_objective_topology_alternatives([missing])
+
+
 def test_phase_six_neutral_traces_match_all_phase_five_reference_runs():
     experiment_root = Path(__file__).resolve().parents[2] / "experiments"
     phase_five_root = experiment_root / "vector_gs_neutral_prior_v1"
