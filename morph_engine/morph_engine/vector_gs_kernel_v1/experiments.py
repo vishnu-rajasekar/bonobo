@@ -7,6 +7,7 @@ from .engine import VectorGSKernelV1
 from .metrics import compute_kernel_metrics
 from .guidance import GREEDY_SCORE
 from .guidance import HARD_CONSTRAINT_MASK
+from .guidance import LEXICOGRAPHIC
 from .guidance import WEIGHTED_STOCHASTIC_SCORE
 from .guidance import GuidanceEngine
 from .guidance import MemberLengthGoal
@@ -22,6 +23,36 @@ MEMBER_LENGTH_STRATEGIES = (
 )
 
 SINGLE_GOAL_IDS = ("angle", "crossing", "load-path", "valence", "domain")
+MULTIOBJECTIVE_STRATEGY_IDS = (
+    "neutral", "weighted_sum", "lexicographic", "hard_soft", "pareto_filter",
+)
+MULTIOBJECTIVE_WEIGHTS = ((0.75, 0.25), (0.5, 0.5), (0.25, 0.75))
+MULTIOBJECTIVE_ORDERINGS = (("length", "load_path"), ("load_path", "length"))
+
+
+def deduplicate_objective_topology_alternatives(rows):
+    """Retain one deterministic representative per objective pair and topology.
+
+    Strategy labels are deliberately absent from the identity: two policies that
+    produce the same objective pair on the same unlabeled topology are evidence
+    for one structural outcome, not two alternatives.
+    """
+    retained = []
+    seen = set()
+    for row in rows:
+        metrics = row["metrics"]
+        topology_signature = metrics.get("diversity_signature")
+        if topology_signature is None:
+            raise ValueError("multi-objective alternatives require a topology signature")
+        key = (
+            float(metrics["member_length_objective"]),
+            float(metrics["total_load_path_objective"]),
+            str(topology_signature),
+        )
+        if key not in seen:
+            seen.add(key)
+            retained.append(row)
+    return retained
 
 
 def make_single_goal(goal_id, assembly):
@@ -68,6 +99,118 @@ def run_single_goal_episode(*, seed, goal_id=None, evaluation_goal_id=None,
                 "total_load_path_efficiency": make_single_goal("load-path", final).evaluate_state(final)["value_before"],
                 "crossing_count":metrics["crossing_count"],"valence_mean":metrics["valence_stats"]["mean"],
                 "goal_response":goal_result},"trace":list(trace),"assembly":final.to_data()}
+
+
+class _MultiObjectivePolicy:
+    """Two-goal policy which consumes only kernel-filtered feasible proposals."""
+
+    def __init__(self, assembly, neutral_policy, strategy_id, maximum_length, variant_index=0):
+        if strategy_id not in MULTIOBJECTIVE_STRATEGY_IDS:
+            raise ValueError("unsupported multi-objective strategy: {0}".format(strategy_id))
+        self.assembly, self.neutral_policy, self.strategy_id = assembly, neutral_policy, strategy_id
+        characteristic = max(1e-12, sum(
+            (assembly.boundary["max"][i] - assembly.boundary["min"][i]) ** 2
+            for i in range(2)) ** 0.5)
+        if strategy_id == "weighted_sum":
+            length_weight, load_weight = MULTIOBJECTIVE_WEIGHTS[variant_index % len(MULTIOBJECTIVE_WEIGHTS)]
+            goals = (MemberLengthGoal(maximum_length, weight=length_weight),
+                     TotalLoadPathGoal(characteristic, weight=load_weight))
+            mode = GREEDY_SCORE
+        elif strategy_id == "lexicographic":
+            ordering = MULTIOBJECTIVE_ORDERINGS[variant_index % len(MULTIOBJECTIVE_ORDERINGS)]
+            goal_by_name = {"length": MemberLengthGoal(maximum_length),
+                            "load_path": TotalLoadPathGoal(characteristic)}
+            goals = tuple(goal_by_name[name] for name in ordering)
+            mode = LEXICOGRAPHIC
+        elif strategy_id == "hard_soft":
+            goals = (MemberLengthGoal(maximum_length, hard=True),
+                     TotalLoadPathGoal(characteristic))
+            mode = GREEDY_SCORE
+        else:
+            goals = (MemberLengthGoal(maximum_length), TotalLoadPathGoal(characteristic))
+            mode = GREEDY_SCORE
+        self.engine = GuidanceEngine(goals, mode)
+
+    @staticmethod
+    def _pareto_front(evaluated):
+        retained = []
+        for candidate in evaluated:
+            values = tuple(result["predicted_value_after"]
+                           for result in candidate["evaluations"].values())
+            dominated = any(
+                all(a <= b for a, b in zip(
+                    (result["predicted_value_after"] for result in other["evaluations"].values()), values))
+                and any(a < b for a, b in zip(
+                    (result["predicted_value_after"] for result in other["evaluations"].values()), values))
+                for other in evaluated if other is not candidate)
+            if not dominated:
+                retained.append(candidate)
+        return retained
+
+    def select(self, state, feasible_proposals, rng):
+        proposals = list(feasible_proposals)
+        if self.strategy_id == "neutral":
+            selected = self.neutral_policy.select(state, proposals, rng)
+            self.last_explanation = {"policy_id": "multiobjective_neutral_v1",
+                                     **deepcopy(self.neutral_policy.last_explanation)}
+            return selected
+        if self.strategy_id != "pareto_filter":
+            selected = self.engine.select(self.assembly, proposals, rng)
+            self.last_explanation = {"policy_id": "multiobjective_{0}_v1".format(self.strategy_id),
+                                     **deepcopy(self.engine.last_trace)}
+            return selected
+        state_results, evaluated = self.engine.evaluate(self.assembly, proposals, rng=rng)
+        retained = self._pareto_front(evaluated)
+        selected = retained[0]["proposal"] if retained else None
+        self.last_explanation = {
+            "policy_id": "multiobjective_pareto_filter_v1", "strategy": "pareto_filter",
+            "basis": "nondominated_proposals_then_declared_order",
+            "feasible_proposal_count": len(proposals),
+            "selected_proposal_id": None if selected is None else selected.proposal_id,
+            "retained_alternative_ids": [item["proposal"].proposal_id for item in retained],
+            "state_evaluations": state_results,
+            "proposal_evaluations": [{"proposal_id": item["proposal"].proposal_id,
+                                      "evaluations": deepcopy(item["evaluations"])}
+                                     for item in evaluated],
+        }
+        return selected
+
+
+def run_multiobjective_episode(*, seed, strategy_id, maximum_length=1.5,
+                               max_steps=12, variant_index=0, scenario_builder=None):
+    assembly = (scenario_builder or make_default_cantilever_scenario)()
+    kernel = VectorGSKernelV1(seed=int(seed), policy_id=DEFAULT_POLICY_ID)
+    kernel.policy = _MultiObjectivePolicy(
+        assembly, kernel.policy, strategy_id, maximum_length, variant_index)
+    started = perf_counter()
+    final, trace = kernel.run(assembly, max_steps=int(max_steps))
+    elapsed = perf_counter() - started
+    metrics = compute_kernel_metrics(final, trace=trace)
+    characteristic = max(1e-12, sum(
+        (final.boundary["max"][i] - final.boundary["min"][i]) ** 2
+        for i in range(2)) ** 0.5)
+    completion = bool(metrics.get("benchmark_complete"))
+    validity = bool(metrics.get("benchmark_validity", {}).get("geometrically_valid"))
+    outcome_classification = (
+        "verified_completed" if completion else
+        "admissible_incomplete_partial" if validity else
+        "invalid_incomplete_partial"
+    )
+    return {
+        "phase_id": "phase-09", "seed": int(seed), "comparator_id": strategy_id,
+        "problem_id": assembly.metadata.get("problem_id", "kernel_scenario"),
+        "step_budget": int(max_steps), "termination_reason": final.metadata.get("termination_reason"),
+        "variant_index": int(variant_index), "runtime_seconds": elapsed,
+        "outcome_classification": outcome_classification,
+        "metrics": {"completion": completion,
+                    "validity": validity,
+                    "dead_end": final.metadata.get("termination_reason") not in ("equilibrium_reached", "completed"),
+                    "diversity_signature": metrics.get("topology_signature"),
+                    "member_length_objective": MemberLengthGoal(maximum_length).evaluate_state(final)["value_before"],
+                    "total_load_path_objective": TotalLoadPathGoal(characteristic).evaluate_state(final)["value_before"],
+                    "member_count": metrics.get("member_count")},
+        "trace": list(trace), "assembly": final.to_data(),
+    }
 
 
 class _MemberLengthPolicy:

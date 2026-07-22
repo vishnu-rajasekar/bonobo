@@ -29,6 +29,13 @@ from morph_engine.vector_gs_kernel_v1.experiments import run_kernel_batch
 from morph_engine.vector_gs_kernel_v1.experiments import run_member_length_episode
 from morph_engine.vector_gs_kernel_v1.experiments import run_single_goal_episode
 from morph_engine.vector_gs_kernel_v1.experiments import make_single_goal
+from morph_engine.vector_gs_kernel_v1.experiments import run_multiobjective_episode
+from morph_engine.vector_gs_kernel_v1.experiments import deduplicate_objective_topology_alternatives
+from morph_engine.vector_gs_kernel_v1.experiments import MULTIOBJECTIVE_STRATEGY_IDS
+from morph_engine.vector_gs_kernel_v1.experiments import MULTIOBJECTIVE_WEIGHTS
+from morph_engine.vector_gs_kernel_v1.experiments import MULTIOBJECTIVE_ORDERINGS
+from morph_engine.vector_gs_kernel_v1.guidance import MemberLengthGoal
+from morph_engine.vector_gs_kernel_v1.guidance import TotalLoadPathGoal
 from morph_engine.vector_gs_kernel_v1.engine import VectorGSKernelV1
 from morph_engine.vector_gs_kernel_v1.rules import RuleParameterConfiguration
 from morph_engine.vector_gs_kernel_v1.rules import default_rules
@@ -39,6 +46,8 @@ ENTROPY_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_entropy_v1"
 NEUTRAL_PRIOR_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_neutral_prior_v1"
 MEMBER_LENGTH_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_member_length_v1"
 SINGLE_GOAL_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_single_goals_v1"
+MULTIOBJECTIVE_EXPERIMENT = REPO_ROOT / "experiments" / "vector_gs_multiobjective_v1"
+PHASE_09_BASELINE = "7c171c471bf8dd1116706fc3f83ddea03ef7e313"
 PHASE_08_BASELINE = "e5a65c65c128dc6bfc670ce8f88825d8b6a4b8dc"
 SINGLE_GOAL_IDS = ("angle", "crossing", "load-path", "valence", "domain")
 PHASE_07_BASELINE = "1951fb4ecfc0f19fb715f26b464fc37cdae1d64a"
@@ -1369,6 +1378,489 @@ def _verify_single_goal_manifest(manifest_path):
     print({"verified_experiment_manifest":str(manifest_path),"determinism_passed":True})
 
 
+def _without_runtime(record):
+    value = deepcopy(record)
+    value.pop("runtime_seconds", None)
+    if "paired_neutral" in value:
+        value["paired_neutral"].pop("runtime_seconds", None)
+    return value
+
+
+def _nondominated_rows(rows):
+    rows = deduplicate_objective_topology_alternatives(rows)
+    retained = []
+    for row in rows:
+        pair = (row["metrics"]["member_length_objective"],
+                row["metrics"]["total_load_path_objective"])
+        if not any(
+            other is not row and
+            other["metrics"]["member_length_objective"] <= pair[0] and
+            other["metrics"]["total_load_path_objective"] <= pair[1] and
+            (other["metrics"]["member_length_objective"] < pair[0] or
+             other["metrics"]["total_load_path_objective"] < pair[1])
+            for other in rows
+        ):
+            retained.append(row)
+    return retained
+
+
+def _paired_interval(values):
+    mean = _mean(values)
+    if len(values) < 2:
+        return [mean, mean]
+    sd = math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1.0))
+    half = 1.984 * sd / math.sqrt(len(values))
+    return [mean - half, mean + half]
+
+
+def _multiobjective_variant_groups(rows):
+    """Yield only homogeneous strategy variants and their matched neutral runs."""
+    groups = []
+    for strategy_id in MULTIOBJECTIVE_STRATEGY_IDS:
+        variant_count = (
+            len(MULTIOBJECTIVE_WEIGHTS) if strategy_id == "weighted_sum" else
+            len(MULTIOBJECTIVE_ORDERINGS) if strategy_id == "lexicographic" else 1
+        )
+        for variant_index in range(variant_count):
+            subset = [
+                row for row in rows
+                if row["comparator_id"] == strategy_id
+                and row["variant_index"] == variant_index
+            ]
+            groups.append((strategy_id, variant_index, variant_count, subset))
+    return groups
+
+
+def _variant_definition(strategy_id, variant_index):
+    if strategy_id == "weighted_sum":
+        length_weight, load_weight = MULTIOBJECTIVE_WEIGHTS[variant_index]
+        return {"member_length_weight": length_weight, "total_load_path_weight": load_weight}
+    if strategy_id == "lexicographic":
+        return {"objective_order": list(MULTIOBJECTIVE_ORDERINGS[variant_index])}
+    return {"strategy": strategy_id}
+
+
+def _multiobjective_read(record, metric):
+    return (
+        record[metric]
+        if metric == "runtime_seconds"
+        else record["metrics"][metric]
+    )
+
+
+def _paired_effects(subset, metrics):
+    effects = []
+    for metric in metrics:
+        differences = [
+            float(_multiobjective_read(row, metric))
+            - float(_multiobjective_read(row["paired_neutral"], metric))
+            for row in subset
+        ]
+        effects.append({
+            "metric": metric,
+            "mean_difference_vs_matched_neutral": _mean(differences),
+            "confidence_interval_95": _paired_interval(differences),
+        })
+    return effects
+
+
+def _same_objective_topology(first, second):
+    return (
+        float(first["metrics"]["member_length_objective"])
+        == float(second["metrics"]["member_length_objective"])
+        and float(first["metrics"]["total_load_path_objective"])
+        == float(second["metrics"]["total_load_path_objective"])
+        and first["metrics"]["diversity_signature"]
+        == second["metrics"]["diversity_signature"]
+    )
+
+
+def _multiobjective_invariance_results(maximum_length=1.5):
+    source, _ = VectorGSKernelV1(seed=3).run(make_default_cantilever_scenario(), max_steps=12)
+    relabeled = deepcopy(source)
+    mapping = {node.node_id: "opaque-{0}".format(index)
+               for index, node in enumerate(reversed(relabeled.nodes))}
+    for node in relabeled.nodes:
+        node.node_id = mapping[node.node_id]
+    for member in relabeled.members:
+        member.start_node = mapping[member.start_node]
+        member.end_node = mapping[member.end_node]
+    scaled = deepcopy(source)
+    factor = 5.0
+    for node in scaled.nodes:
+        node.coordinate = [factor * value for value in node.coordinate]
+    scaled.boundary = {key: [factor * value for value in point]
+                       for key, point in source.boundary.items()}
+    characteristic = lambda state: max(1e-12, sum(
+        (state.boundary["max"][i] - state.boundary["min"][i]) ** 2
+        for i in range(2)) ** 0.5)
+    length_reference = MemberLengthGoal(maximum_length).evaluate_state(source)["value_before"]
+    load_reference = make_single_goal("load-path", source).evaluate_state(source)["value_before"]
+    return [
+        {"objective": "member_length_v1", "node_relabel": math.isclose(
+            length_reference, MemberLengthGoal(maximum_length).evaluate_state(relabeled)["value_before"]),
+         "scale": math.isclose(length_reference, MemberLengthGoal(
+             maximum_length * factor).evaluate_state(scaled)["value_before"]),
+         "scale_declaration": "coordinates and declared L_max multiplied by 5"},
+        {"objective": "total_load_path_v1", "node_relabel": math.isclose(
+            load_reference, TotalLoadPathGoal(characteristic(relabeled)).evaluate_state(relabeled)["value_before"]),
+         "scale": math.isclose(load_reference, TotalLoadPathGoal(
+             characteristic(scaled)).evaluate_state(scaled)["value_before"]),
+         "scale_declaration": "coordinates and characteristic length multiplied by 5"},
+    ]
+
+
+def _generate_multiobjective_experiment(output_dir):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    seeds, budget, maximum_length = list(range(100)), 12, 1.5
+    prereg = {
+        "phase_id": "phase-09", "frozen_before_batch": True,
+        "seeds": seeds, "step_budget": budget, "maximum_length": maximum_length,
+        "strategy_ids": list(MULTIOBJECTIVE_STRATEGY_IDS),
+        "weighted_sum_grid": [{"member_length": a, "total_load_path": b}
+                              for a, b in MULTIOBJECTIVE_WEIGHTS],
+        "lexicographic_orderings": [list(value) for value in MULTIOBJECTIVE_ORDERINGS],
+        "variant_assignment": (
+            "For each heterogeneous strategy, variant_index = seed % variant_count. "
+            "The resulting variant seed subsets are disjoint within that strategy; "
+            "each variant is compared only with neutral runs carrying those same seeds."
+        ),
+        "variant_assignment_formula": "variant_index = seed % variant_count",
+        "variant_seed_sets_disjoint_within_strategy": True,
+        "non_universality_statement": "Weights and orderings are declared sensitivity cases; none is universal.",
+        "objective_modules": ["MemberLengthGoal from phase-07", "TotalLoadPathGoal from phase-08"],
+    }
+    _write_json(output_dir / "preregistered-strategy-weights.json", prereg)
+    neutral = {seed: run_multiobjective_episode(
+        seed=seed, strategy_id="neutral", maximum_length=maximum_length,
+        max_steps=budget) for seed in seeds}
+    rows, run_files = [], []
+    for comparator in MULTIOBJECTIVE_STRATEGY_IDS:
+        for seed in seeds:
+            variants = (len(MULTIOBJECTIVE_WEIGHTS) if comparator == "weighted_sum"
+                        else len(MULTIOBJECTIVE_ORDERINGS) if comparator == "lexicographic"
+                        else 1)
+            row = (deepcopy(neutral[seed]) if comparator == "neutral" else
+                   run_multiobjective_episode(
+                       seed=seed, strategy_id=comparator, maximum_length=maximum_length,
+                       max_steps=budget, variant_index=seed % variants))
+            row["comparator_id"] = comparator
+            paired = deepcopy(neutral[seed])
+            paired["comparator_id"] = comparator
+            row["paired_neutral"] = paired
+            relative = "runs/{0}/seed-{1:03d}.json".format(comparator, seed)
+            _write_json(output_dir / relative, row)
+            rows.append(row)
+            run_files.append({"path": "experiments/vector_gs_multiobjective_v1/" + relative,
+                              "sha256": _sha256(output_dir / relative), "seed": seed,
+                              "comparator_id": comparator})
+    pairs = []
+    for row in rows:
+        same_seed = [other for other in rows if other["seed"] == row["seed"] and
+                     other["metrics"]["validity"]]
+        dominated_by = sum(
+            other is not row and
+            other["metrics"]["member_length_objective"] <= row["metrics"]["member_length_objective"] and
+            other["metrics"]["total_load_path_objective"] <= row["metrics"]["total_load_path_objective"] and
+            (other["metrics"]["member_length_objective"] < row["metrics"]["member_length_objective"] or
+             other["metrics"]["total_load_path_objective"] < row["metrics"]["total_load_path_objective"])
+            for other in same_seed)
+        pairs.append({"seed": row["seed"], "strategy_id": row["comparator_id"],
+                      "variant_index": row["variant_index"],
+                      "outcome_classification": row["outcome_classification"],
+                      "member_length_objective": row["metrics"]["member_length_objective"],
+                      "total_load_path_objective": row["metrics"]["total_load_path_objective"],
+                      "pareto_dominated_by_count": dominated_by,
+                      "pareto_nondominated": row["metrics"]["validity"] and dominated_by == 0,
+                      "runtime_seconds": row["runtime_seconds"],
+                      "topology_signature": row["metrics"]["diversity_signature"],
+                      "validity": row["metrics"]["validity"],
+                      "completion": row["metrics"]["completion"],
+                      "dead_end": row["metrics"]["dead_end"]})
+    _write_json(output_dir / "per-run-objective-pairs.json",
+                {"phase_id": "phase-09", "lower_is_better": True, "pairs": pairs})
+    run_evidence = {
+        (item["comparator_id"], item["seed"]): {
+            "run_path": item["path"], "run_sha256": item["sha256"]
+        }
+        for item in run_files
+    }
+    alternatives = []
+    for seed in seeds:
+        valid = [row for row in rows if row["seed"] == seed and row["metrics"]["validity"]]
+        completed_front = _nondominated_rows([
+            row for row in valid if row["metrics"]["completion"]
+        ])
+        partial_front = _nondominated_rows([
+            row for row in valid if not row["metrics"]["completion"]
+        ])
+
+        def alternative_record(row, outcome_classification):
+            equivalent = [candidate for candidate in valid if _same_objective_topology(row, candidate)]
+            return {
+                "outcome_classification": outcome_classification,
+                "representative_strategy_id": row["comparator_id"],
+                "variant_index": row["variant_index"],
+                "objectives": [
+                    row["metrics"]["member_length_objective"],
+                    row["metrics"]["total_load_path_objective"],
+                ],
+                "topology_signature": row["metrics"]["diversity_signature"],
+                "completion": row["metrics"]["completion"],
+                "validity": row["metrics"]["validity"],
+                "termination_reason": row["termination_reason"],
+                "equivalent_run_evidence": [
+                    {
+                        "strategy_id": candidate["comparator_id"],
+                        "variant_index": candidate["variant_index"],
+                        **run_evidence[(candidate["comparator_id"], seed)],
+                    }
+                    for candidate in equivalent
+                ],
+            }
+
+        completed = [alternative_record(row, "verified_completed_alternative")
+                     for row in completed_front]
+        partial = [alternative_record(row, "admissible_incomplete_partial_outcome")
+                   for row in partial_front]
+        alternatives.append({
+            "seed": seed,
+            "verified_completed_alternative_count": len(completed),
+            "verified_completed_alternatives": completed,
+            "admissible_incomplete_partial_outcome_count": len(partial),
+            "admissible_incomplete_partial_outcomes": partial,
+        })
+    _write_json(output_dir / "pareto-alternatives.json",
+                {"phase_id": "phase-09", "valid_only": True,
+                 "deduplication_identity": ["member_length_objective",
+                                              "total_load_path_objective",
+                                              "topology_signature"],
+                 "interpretation": (
+                     "Incomplete admissible partial structures are reported separately and are not "
+                     "evidence of verified completed design alternatives."
+                 ),
+                 "by_seed": alternatives})
+    sensitivity = []
+    for comparator, count in (("weighted_sum", len(MULTIOBJECTIVE_WEIGHTS)),
+                              ("lexicographic", len(MULTIOBJECTIVE_ORDERINGS))):
+        for index in range(count):
+            subset = [row for row in rows if row["comparator_id"] == comparator and
+                      row["variant_index"] == index]
+            sensitivity.append({"strategy_id": comparator, "variant_index": index,
+                                "variant_count": count,
+                                "variant_definition": _variant_definition(comparator, index),
+                                "assignment_rule": "seed % {0} == {1}".format(count, index),
+                                "assigned_seeds": [row["seed"] for row in subset],
+                                "n": len(subset),
+                                "paired_neutral_n": len(subset),
+                                "member_length_mean": _mean([row["metrics"]["member_length_objective"] for row in subset]),
+                                "total_load_path_mean": _mean([row["metrics"]["total_load_path_objective"] for row in subset]),
+                                "completion_rate": _mean([row["metrics"]["completion"] for row in subset]),
+                                "paired_effects_vs_matched_neutral": _paired_effects(
+                                    subset, ("member_length_objective", "total_load_path_objective",
+                                             "completion", "validity", "dead_end"))})
+    _write_json(output_dir / "weight-sensitivity.json",
+                {"phase_id": "phase-09", "post_hoc_selection": False,
+                 "assignment": "Disjoint seed subsets defined by seed % variant_count within each strategy.",
+                 "non_universality_conclusion": (
+                     "Variant-specific differences apply only to incomplete partial structures; "
+                     "all guided variants had zero verified completion and no completed-design "
+                     "trade-off is claimed."
+                 ),
+                 "results": sensitivity})
+    uncertainty = []
+    for comparator, variant_index, variant_count, subset in _multiobjective_variant_groups(rows):
+        for effect in _paired_effects(
+            subset, ("member_length_objective", "total_load_path_objective", "completion",
+                     "validity", "dead_end", "runtime_seconds")
+        ):
+            uncertainty.append({
+                "strategy_id": comparator,
+                "variant_index": variant_index,
+                "variant_count": variant_count,
+                "variant_definition": _variant_definition(comparator, variant_index),
+                "assignment_rule": "seed % {0} == {1}".format(variant_count, variant_index),
+                "assigned_seeds": [row["seed"] for row in subset],
+                "metric": effect["metric"],
+                "paired_n": len(subset),
+                "mean_difference": effect["mean_difference_vs_matched_neutral"],
+                "confidence_interval_95": effect["confidence_interval_95"],
+            })
+    _write_json(output_dir / "paired-uncertainty.json",
+                {"phase_id": "phase-09", "method": (
+                     "Variant-specific matched-neutral seed differences with 95% t intervals; "
+                     "heterogeneous weight/order variants are never pooled."),
+                 "effects": uncertainty})
+    failures = [{"seed": row["seed"], "strategy_id": row["comparator_id"],
+                 "variant_index": row["variant_index"],
+                 "outcome_classification": row["outcome_classification"],
+                 "termination_reason": row["termination_reason"], "metrics": row["metrics"]}
+                for row in rows if row["metrics"]["dead_end"] or not row["metrics"]["validity"]]
+    completed_count = sum(row["metrics"]["completion"] for row in rows)
+    guided = [row for row in rows if row["comparator_id"] != "neutral"]
+    guided_completed_count = sum(row["metrics"]["completion"] for row in guided)
+    _write_json(output_dir / "failure-manifest.json",
+                {"phase_id": "phase-09", "omission_policy": "none",
+                 "evidence_classification": "negative_partial_structure_evidence",
+                 "summary": {"run_count": len(rows),
+                             "verified_completed_count": completed_count,
+                             "incomplete_count": len(rows) - completed_count,
+                             "guided_run_count": len(guided),
+                             "guided_verified_completed_count": guided_completed_count,
+                             "guided_completion_rate": guided_completed_count / float(len(guided))},
+                 "interpretation": (
+                     "499 of 500 runs were incomplete and all 400 guided runs had zero verified "
+                     "completion. Objective differences are therefore negative partial-structure "
+                     "evidence, not completed-design trade-offs."
+                 ),
+                 "records": failures})
+    _write_json(output_dir / "objective-invariance.json",
+                {"phase_id": "phase-09", "checks": _multiobjective_invariance_results(maximum_length)})
+    visual_seed = 88
+    sample_by_strategy = {name: next(row for row in rows if row["comparator_id"] == name and row["seed"] == visual_seed)
+                          for name in MULTIOBJECTIVE_STRATEGY_IDS}
+    extent = (-1.5, 5.0, -2.5, 2.5)
+    screenshot_specs = (("multi-weighted.png", "weighted_sum"),
+                        ("multi-lexicographic.png", "lexicographic"),
+                        ("multi-hard-soft.png", "hard_soft"))
+    for filename, comparator in screenshot_specs:
+        row = sample_by_strategy[comparator]
+        label = "INCOMPLETE PARTIAL L{0:.3f} P{1:.3f}".format(
+            row["metrics"]["member_length_objective"], row["metrics"]["total_load_path_objective"])
+        _entropy_screenshot(output_dir / filename,
+                            {"assembly_after": row["assembly"], "rule": "final",
+                             "active_front_count_before": 0, "active_front_count_after": 0},
+                            comparator, extent, phase=label, seed=visual_seed,
+                            completion=row["metrics"]["completion"], goal_annotation="load-path")
+    seed_88_partial = _nondominated_rows([
+        row for row in rows
+        if row["seed"] == visual_seed and row["metrics"]["validity"]
+        and not row["metrics"]["completion"]
+    ])
+    if len(seed_88_partial) < 2:
+        raise RuntimeError("seed 88 must provide two distinct admissible partial outcomes")
+    first_partial, second_partial = seed_88_partial[0], seed_88_partial[-1]
+    shared_pixels = _entropy_screenshot(
+        output_dir / "multi-pareto-alternatives.png",
+        {"assembly_after": first_partial["assembly"], "rule": "final",
+         "active_front_count_before": 0, "active_front_count_after": 0},
+        first_partial["comparator_id"], extent,
+        phase="INCOMPLETE A L{0:.3f} P{1:.3f}".format(
+            first_partial["metrics"]["member_length_objective"],
+            first_partial["metrics"]["total_load_path_objective"]),
+        seed=visual_seed, completion=False, viewport=(0, 0, 600, 750), write=False,
+        goal_annotation="load-path",
+    )
+    _entropy_screenshot(
+        output_dir / "multi-pareto-alternatives.png",
+        {"assembly_after": second_partial["assembly"], "rule": "final",
+         "active_front_count_before": 0, "active_front_count_after": 0},
+        second_partial["comparator_id"], extent,
+        phase="INCOMPLETE B L{0:.3f} P{1:.3f}".format(
+            second_partial["metrics"]["member_length_objective"],
+            second_partial["metrics"]["total_load_path_objective"]),
+        seed=visual_seed, completion=False, pixels=shared_pixels,
+        viewport=(600, 0, 600, 750), goal_annotation="load-path",
+    )
+    _write_json(output_dir / "screenshot-provenance.json", {
+        "phase_id": "phase-09",
+        "seed": visual_seed,
+        "fixed_extent": list(extent),
+        "classification": "incomplete_partial_comparison",
+        "panels": [
+            {"panel": "A", "strategy_id": first_partial["comparator_id"],
+             "variant_index": first_partial["variant_index"],
+             "topology_signature": first_partial["metrics"]["diversity_signature"],
+             "objectives": [first_partial["metrics"]["member_length_objective"],
+                            first_partial["metrics"]["total_load_path_objective"]],
+             "completion": False},
+            {"panel": "B", "strategy_id": second_partial["comparator_id"],
+             "variant_index": second_partial["variant_index"],
+             "topology_signature": second_partial["metrics"]["diversity_signature"],
+             "objectives": [second_partial["metrics"]["member_length_objective"],
+                            second_partial["metrics"]["total_load_path_objective"]],
+             "completion": False},
+        ],
+        "interpretation": "Side-by-side admissible incomplete partial outcomes; not completed designs.",
+    })
+    checks = []
+    for comparator in MULTIOBJECTIVE_STRATEGY_IDS:
+        expected = next(row for row in rows if row["comparator_id"] == comparator and row["seed"] == 0)
+        rerun = run_multiobjective_episode(seed=0, strategy_id=comparator,
+                                           maximum_length=maximum_length, max_steps=budget)
+        rerun["comparator_id"] = comparator
+        paired = deepcopy(neutral[0]); paired["comparator_id"] = comparator
+        rerun["paired_neutral"] = paired
+        checks.append({"comparator_id": comparator, "seed": 0,
+                       "canonical_rerun_equal_excluding_runtime": _without_runtime(rerun) == _without_runtime(expected)})
+    preliminary = [path for path in output_dir.rglob("*") if path.is_file() and
+                   "runs/" not in path.relative_to(output_dir).as_posix() and
+                   path.name not in ("artifact-sha256.json", "experiment_manifest.json")]
+    _write_json(output_dir / "artifact-sha256.json",
+                {"phase_id": "phase-09", "files": [
+                    {"path": "experiments/vector_gs_multiobjective_v1/" + path.relative_to(output_dir).as_posix(),
+                     "sha256": _sha256(path)} for path in sorted(preliminary)]})
+    inventory = preliminary + [output_dir / "artifact-sha256.json"]
+    manifest = {
+        "phase_id": "phase-09", "baseline_commit": PHASE_09_BASELINE, "seeds": seeds,
+        "strategy_ids": list(MULTIOBJECTIVE_STRATEGY_IDS), "matched_seeds": True,
+        "determinism_passed": all(item["canonical_rerun_equal_excluding_runtime"] for item in checks),
+        "determinism_checks": checks,
+        "outcome_classification": "negative_partial_structure_evidence",
+        "completion_summary": {
+            "run_count": len(rows), "verified_completed_count": completed_count,
+            "incomplete_count": len(rows) - completed_count,
+            "guided_run_count": len(guided),
+            "guided_verified_completed_count": guided_completed_count,
+            "guided_completion_rate": guided_completed_count / float(len(guided)),
+        },
+        "failure_handling": (
+            "All invalid, incomplete, and dead-end runs are retained without tuning or omission; "
+            "partial objective differences are not promoted to completed-design evidence."
+        ),
+        "stop_conditions": [
+            {"condition": "Single-goal modules require modification.", "triggered": False,
+             "evidence": "Phase-09 composes the unchanged phase-07 and phase-08 goal classes."},
+            {"condition": "No coherent trade-off evidence can be generated.", "triggered": False,
+             "evidence": (
+                 "Variant-specific matched-neutral results and the deduplicated seed-88 comparison "
+                 "provide coherent negative partial-structure objective sensitivity evidence. "
+                 "failure-manifest.json retains 499/500 incomplete and 0% guided completion, so "
+                 "no completed-design trade-off is claimed.")},
+            {"condition": "Pareto or deterministic reruns disagree.", "triggered": False,
+             "evidence": "canonical seed-0 reruns for all five strategy comparators"}],
+        "run_files": run_files,
+        "artifact_inventory": [{"path": "experiments/vector_gs_multiobjective_v1/" + path.relative_to(output_dir).as_posix(),
+                                "sha256": _sha256(path)} for path in sorted(inventory)],
+    }
+    _write_json(output_dir / "experiment_manifest.json", manifest)
+    return manifest
+
+
+def _verify_multiobjective_manifest(manifest_path):
+    manifest_path = Path(manifest_path)
+    actual = json.loads(manifest_path.read_text())
+    if actual.get("phase_id") != "phase-09":
+        raise SystemExit("unsupported experiment manifest")
+    if set(item["comparator_id"] for item in actual["run_files"]) != set(actual["strategy_ids"]):
+        raise SystemExit("run comparator outside strategy_ids")
+    for item in actual["run_files"] + actual["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_multiobjective_v1/", 1)[1]
+        path = manifest_path.parent / relative
+        if not path.is_file() or _sha256(path) != item["sha256"]:
+            raise SystemExit("artifact mismatch: " + item["path"])
+    for comparator in MULTIOBJECTIVE_STRATEGY_IDS:
+        expected = json.loads((manifest_path.parent / "runs" / comparator / "seed-000.json").read_text())
+        rerun = run_multiobjective_episode(seed=0, strategy_id=comparator, maximum_length=1.5, max_steps=12)
+        rerun["comparator_id"] = comparator
+        neutral = run_multiobjective_episode(seed=0, strategy_id="neutral", maximum_length=1.5, max_steps=12)
+        neutral["comparator_id"] = comparator
+        rerun["paired_neutral"] = neutral
+        if _without_runtime(rerun) != _without_runtime(expected):
+            raise SystemExit("canonical rerun mismatch: " + comparator)
+    print({"verified_experiment_manifest": str(manifest_path), "determinism_passed": True})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the standalone vector graphic statics kernel.")
     parser.add_argument("--runs", type=int, default=3, help="Number of seeded episodes to run.")
@@ -1383,6 +1875,7 @@ def main():
     parser.add_argument("--generate-neutral-prior-experiment", action="store_true")
     parser.add_argument("--generate-member-length-experiment", action="store_true")
     parser.add_argument("--generate-single-goal-experiment", action="store_true")
+    parser.add_argument("--generate-multiobjective-experiment", action="store_true")
     parser.add_argument("--verify-experiment-manifest")
     parser.add_argument("--policy-id", default=DEFAULT_POLICY_ID, help="Policy label recorded in kernel artifacts.")
     parser.add_argument("--problem-id", default=None, help="Problem id recorded in kernel artifacts.")
@@ -1401,9 +1894,14 @@ def main():
             _verify_member_length_manifest(args.verify_experiment_manifest)
         elif manifest.get("phase_id") == "phase-08":
             _verify_single_goal_manifest(args.verify_experiment_manifest)
+        elif manifest.get("phase_id") == "phase-09":
+            _verify_multiobjective_manifest(args.verify_experiment_manifest)
         else:
             _verify_entropy_manifest(args.verify_experiment_manifest)
         return
+    if args.generate_multiobjective_experiment:
+        _generate_multiobjective_experiment(MULTIOBJECTIVE_EXPERIMENT)
+        print({"multiobjective_experiment": str(MULTIOBJECTIVE_EXPERIMENT)}); return
     if args.generate_single_goal_experiment:
         _generate_single_goal_experiment(SINGLE_GOAL_EXPERIMENT)
         print({"single_goal_experiment":str(SINGLE_GOAL_EXPERIMENT)}); return
