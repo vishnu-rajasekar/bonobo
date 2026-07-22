@@ -20,6 +20,9 @@ from morph_engine.vector_gs_kernel_v1.rules import rule_family
 from morph_engine.vector_gs_kernel_v1.rules import ActionProposal
 from morph_engine.vector_gs_kernel_v1 import NeutralProposalPolicy
 from morph_engine.vector_gs_kernel_v1.metrics import compute_kernel_metrics
+from morph_engine.vector_gs_kernel_v1.learning import MINIMAL_TABULAR_Q_POLICY_ID
+from morph_engine.vector_gs_kernel_v1.learning import TabularQLearner
+from morph_engine.vector_gs_kernel_v1.learning import observation_action_reward_schema
 
 
 ACTION_PROPOSAL_ARTIFACT_DIR = (
@@ -992,3 +995,107 @@ def test_phase_six_neutral_traces_match_all_phase_five_reference_runs():
     assert len(policy_ids) == 4
     assert len(seeds) == 100
     assert not mismatches
+
+
+def test_phase_ten_compact_contract_excludes_identity_geometry_and_equilibrium_reward():
+    schema = observation_action_reward_schema()
+    assert schema["policy_id"] == "minimal_tabular_q_v1"
+    assert schema["observation_fields"] == [
+        "active_front_count", "entropy_class", "rule_family_availability",
+        "normalized_distance_to_support", "length_violation",
+        "load_path_increment", "closure_availability",
+    ]
+    assert schema["equilibrium_reward"] is False
+    assert set(schema["excluded_fields"]) == {
+        "node_ids", "absolute_coordinates", "complete_adjacency",
+        "scenario_names", "benchmark_flags",
+    }
+
+
+def test_phase_ten_evaluation_is_seed_deterministic_and_uses_feasible_actions():
+    learner = TabularQLearner()
+    first = kernel_experiments.run_minimal_rl_episode(
+        seed=2000, policy_id=MINIMAL_TABULAR_Q_POLICY_ID, learner=learner)
+    second = kernel_experiments.run_minimal_rl_episode(
+        seed=2000, policy_id=MINIMAL_TABULAR_Q_POLICY_ID, learner=learner)
+    first.pop("runtime_seconds"); second.pop("runtime_seconds")
+    assert first == second
+    selected = [step for step in first["trace"] if step.get("proposal")]
+    assert selected
+    assert all(step["proposal"]["validity"] for step in selected)
+
+
+def test_phase_ten_learned_terminal_reward_reaches_final_q_update_once():
+    learner = TabularQLearner()
+    row = kernel_experiments.run_minimal_rl_episode(
+        seed=2000, policy_id=MINIMAL_TABULAR_Q_POLICY_ID,
+        learner=learner, learn=True)
+    components = row["reward_record"]["reward_components"]
+    assert row["metrics"]["dead_end"] is True
+    assert sum(item["dead_end_penalty"] for item in components) == 2.0
+    assert sum(item["completion_bonus"] for item in components) == 0.0
+    assert learner.update_count == len(components)
+    assert components[-1]["dead_end_penalty"] == 2.0
+    assert sum(bool(item["dead_end_penalty"]) for item in components) == 1
+
+
+def test_phase_ten_frozen_splits_are_pairwise_disjoint_and_transfer_is_held_out():
+    train = set(kernel_experiments.PHASE_10_TRAINING_SEEDS)
+    validation = set(kernel_experiments.PHASE_10_VALIDATION_SEEDS)
+    held_out = set(kernel_experiments.PHASE_10_HELD_OUT_SEEDS)
+    assert not train & validation and not train & held_out and not validation & held_out
+    row = kernel_experiments.run_minimal_rl_episode(
+        seed=2050, policy_id=MINIMAL_TABULAR_Q_POLICY_ID,
+        learner=TabularQLearner(), scenario_builder=make_michell_diversity_cantilever_scenario)
+    assert row["problem_id"] != kernel_experiments.run_minimal_rl_episode(
+        seed=2050, policy_id=MINIMAL_TABULAR_Q_POLICY_ID,
+        learner=TabularQLearner())["problem_id"]
+
+
+def test_phase_ten_artifacts_are_hashed_stratified_and_report_negative_completion_result():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_minimal_rl_v1"
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    assert manifest["phase_id"] == "phase-10"
+    assert manifest["determinism_passed"] is True
+    assert len(manifest["run_files"]) == 400
+    assert len({(row["policy_id"], row["seed"]) for row in manifest["run_files"]}) == 400
+    for row in manifest["run_files"] + manifest["artifact_inventory"]:
+        relative = row["path"].split("vector_gs_minimal_rl_v1/", 1)[1]
+        artifact = root / relative
+        assert artifact.is_file()
+        assert hashlib.sha256(artifact.read_bytes()).hexdigest() == row["sha256"]
+
+    records = []
+    for item in manifest["run_files"]:
+        relative = item["path"].split("vector_gs_minimal_rl_v1/", 1)[1]
+        records.append(json.loads((root / relative).read_text()))
+    for record in records:
+        components = record["reward_record"]["reward_components"]
+        expected_dead_end = 2.0 if record["metrics"]["dead_end"] else 0.0
+        expected_completion = 5.0 if record["metrics"]["completion"] else 0.0
+        assert sum(item["dead_end_penalty"] for item in components) == expected_dead_end
+        assert sum(item["completion_bonus"] for item in components) == expected_completion
+        assert sum(bool(item["dead_end_penalty"]) for item in components) <= 1
+        assert sum(bool(item["completion_bonus"]) for item in components) <= 1
+
+    comparison = json.loads((root / "held-out-paired-comparison.json").read_text())
+    assert set(comparison["scenario_summaries"]) == {
+        "held_out_reference_geometry", "held_out_reaction_geometry",
+    }
+    assert all(
+        summary[policy_id]["run_count"] == 50
+        for summary in comparison["scenario_summaries"].values()
+        for policy_id in comparison["policy_ids"]
+    )
+    assert comparison["transfer_scope"]["not_demonstrated"] == "starting-topology transfer"
+
+    negative = json.loads((root / "negative-result-record.json").read_text())
+    assert negative["negative_result"] is True
+    assert negative["learned_completion_rate"] == 0.04
+    assert negative["neutral_completion_rate"] == 0.01
+    assert negative["paired_completion_difference_95pct"][0] <= 0.0
+    assert negative["paired_completion_difference_95pct"][1] >= 0.0
+    assert negative["completion_improvement_supported"] is False
+    assert negative["completion_claimed"] is False
+    assert negative["topology_transfer_claimed"] is False
+    assert negative["partial_objective_response"]["claim_scope"] == "incomplete partial structures only"
