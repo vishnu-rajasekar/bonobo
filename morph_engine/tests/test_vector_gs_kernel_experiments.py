@@ -766,6 +766,56 @@ def test_phase_seven_member_length_artifacts_are_paired_complete_and_hashed():
         assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
 
 
+def test_phase_eight_single_goal_artifacts_are_paired_complete_and_hashed():
+    root = Path(__file__).resolve().parents[2] / "experiments" / "vector_gs_single_goals_v1"
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    assert manifest["phase_id"] == "phase-08"
+    assert manifest["baseline_commit"] == "e5a65c65c128dc6bfc670ce8f88825d8b6a4b8dc"
+    assert manifest["seeds"] == list(range(100))
+    assert manifest["goal_ids"] == ["angle", "crossing", "load-path", "valence", "domain"]
+    assert manifest["matched_seeds"] is True and manifest["determinism_passed"] is True
+    assert len(manifest["run_files"]) == 500
+    assert {(item["comparator_id"], item["seed"]) for item in manifest["run_files"]} == {
+        (comparator, seed) for comparator in manifest["goal_ids"]
+        for seed in range(100)
+    }
+    assert all(
+        json.loads((root / item["path"].split("vector_gs_single_goals_v1/", 1)[1]).read_text())
+        ["paired_neutral"]["comparator_id"] == "neutral"
+        for item in manifest["run_files"]
+    )
+    assert all(not item["triggered"] for item in manifest["stop_conditions"])
+    prereg = json.loads((root / "preregistered-goal-configurations.json").read_text())
+    assert prereg["no_combined_goals"] is True and prereg["vector_backend_dimension"] == "2D"
+    assert [item["goal_id"] for item in prereg["goals"]] == manifest["goal_ids"]
+    paired = json.loads((root / "per-goal-paired-results.json").read_text())
+    assert {item["goal_id"] for item in paired["effects"]} == set(manifest["goal_ids"])
+    assert all(item["baseline_id"] == "neutral" and item["paired_n"] == 100
+               and "confidence_interval_95" in item for item in paired["effects"])
+    for goal_id in manifest["goal_ids"]:
+        goal_effects = {item["metric"]: item for item in paired["effects"]
+                        if item["goal_id"] == goal_id}
+        assert {"runtime_seconds", "diversity", "goal_response",
+                "total_load_path_efficiency"} <= set(goal_effects)
+        assert all("confidence_interval_95" in goal_effects[metric]
+                   for metric in ("runtime_seconds", "diversity", "goal_response"))
+    invariance = json.loads((root / "invariance-report.json").read_text())
+    assert all(item["classification"] == "pass" and item["node_relabel"]
+               and item["translation"] and item["rotation"] and item["scale"]
+               for item in invariance["checks"])
+    domain_check = next(item for item in invariance["checks"]
+                        if item["goal_id"] == "domain")
+    assert domain_check["rotation"] is True
+    assert "90-degree planar rotation" in domain_check["evidence"]
+    assert {path.name for path in root.glob("goal-*-paired.png")} == {
+        "goal-angle-paired.png", "goal-crossing-paired.png", "goal-load-path-paired.png",
+        "goal-valence-paired.png", "goal-domain-paired.png",
+    }
+    for item in manifest["run_files"] + manifest["artifact_inventory"]:
+        relative = item["path"].split("vector_gs_single_goals_v1/", 1)[1]
+        assert hashlib.sha256((root / relative).read_bytes()).hexdigest() == item["sha256"]
+
+
 def test_phase_six_neutral_traces_match_all_phase_five_reference_runs():
     experiment_root = Path(__file__).resolve().parents[2] / "experiments"
     phase_five_root = experiment_root / "vector_gs_neutral_prior_v1"
