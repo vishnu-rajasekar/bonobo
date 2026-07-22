@@ -42,7 +42,9 @@ This note maps Juney's `GDGS` vector-GS concepts into Bonobo's layered architect
 ## Rule mapping
 - Juney Rule 1 `Create Node` -> direct but adapted port
   - Bonobo destination: [`create_node_rule.py`](/Users/apple/Desktop/DEV/bonobo/morph_engine/morph_engine/grammar/rules/create_node_rule.py)
-  - status: provisional prototype
+  - active kernel status: intended GDGS initialization restored; creates a
+    disconnected `FLOAT` node with a rotated temporary force and its closing
+    temporary force, without creating a member
 - Juney Rule 2 `Extend Node` -> adapted port
   - Bonobo destination: [`extend_node_rule.py`](/Users/apple/Desktop/DEV/bonobo/morph_engine/morph_engine/grammar/rules/extend_node_rule.py)
   - status: active
@@ -63,13 +65,21 @@ This note maps Juney's `GDGS` vector-GS concepts into Bonobo's layered architect
   - status: intentionally not ported as a heavyweight runtime object
 
 ## Helper migration
+- The active MVP implementations listed below live in
+  `vector_gs_kernel_v1/operators.py`; the older graph-runtime destinations are
+  reintegration targets, not the currently validated execution path.
 - `GetTempForce` -> direct port in [`force_ops.py`](/Users/apple/Desktop/DEV/bonobo/morph_engine/morph_engine/grammar/operators/force_ops.py)
-- `FlipTempForceDir` -> direct port in `force_ops.py`
-- `GetLineOfAction` -> adapted port through `StructuralNodeView.active_line_of_action`
-- `TransferMemberForce` -> adapted port in `force_ops.py`
-- `RearrangeForces` -> adapted port in [`node_ops.py`](/Users/apple/Desktop/DEV/bonobo/morph_engine/morph_engine/grammar/operators/node_ops.py)
-- `EquilibrateNode` -> adapted port in `node_ops.py` and `StructuralNodeView.equilibrium_summary`
-- `ConnectTwoForces` / `ResolveTwoForces` -> adapted ports in `node_ops.py`
+- `FlipTempForceDir` -> faithful vector port: flip force class, preserve vector
+- `GetLineOfAction` -> faithful vector port: `class_sign * unit(vector)`
+- `TransferMemberForce` -> faithful equal-and-opposite endpoint transfer
+- `RearrangeForces` -> corrected intended clockwise ordering using outward
+  force locations; the checked-in GDGS assignment targets `Forcelist` rather
+  than `Forces`
+- `EquilibrateNode` -> faithful closing-vector construction with explicit
+  residual replacement and zero-residual handling
+- `ConnectTwoForces` -> faithful temp-to-member conversion at a projected hub
+- `ResolveTwoForces` -> full-vector collinearity/equal-and-opposite correction
+  of the checked-in x-component-only test
 
 ## Deferred or intentionally not ported
 - Rhino / Grasshopper geometry object model

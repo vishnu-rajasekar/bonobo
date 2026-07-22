@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2036" height="1386" viewBox="0 0 2036 1386">
+<!-- renderer: render_vector_gs_plan.py; projection: orthographic-plan; fixed extent: [-1.0, 4.0, -2.0, 2.0]; grid: false; axes: false -->
+<defs>
+<marker id="load" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#00A6D6"/></marker>
+<marker id="reaction" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#009E73"/></marker>
+<marker id="temporary" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#E69F00"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="white"/>
+<text x="70" y="55" font-family="Times New Roman,Times,serif" font-size="34" font-weight="700" fill="#202124">Initial equilibrium-informed fronts</text>
+<text x="70" y="94" font-family="Times New Roman,Times,serif" font-size="22" fill="#555">seed 1 · step 0/9 · phase start · termination in progress</text>
+<line x1="70" y1="135" x2="115" y2="135" stroke="#C83E4D" stroke-width="3.0"/>
+<text x="125" y="142" font-family="Times New Roman,Times,serif" font-size="20" fill="#333">tension (+)</text>
+<line x1="435" y1="135" x2="480" y2="135" stroke="#154C79" stroke-width="8.0"/>
+<text x="490" y="142" font-family="Times New Roman,Times,serif" font-size="20" fill="#333">compression (-)</text>
+<line x1="800" y1="135" x2="845" y2="135" stroke="#00A6D6" stroke-width="5.0"/>
+<text x="855" y="142" font-family="Times New Roman,Times,serif" font-size="20" fill="#333">applied load</text>
+<line x1="1165" y1="135" x2="1210" y2="135" stroke="#009E73" stroke-width="5.0"/>
+<text x="1220" y="142" font-family="Times New Roman,Times,serif" font-size="20" fill="#333">reaction</text>
+<line x1="1530" y1="135" x2="1575" y2="135" stroke="#E69F00" stroke-width="4.0"/>
+<text x="1585" y="142" font-family="Times New Roman,Times,serif" font-size="20" fill="#333">temporary force</text>
+<circle cx="684.88" cy="945.08" r="14" fill="white" stroke="#202124" stroke-width="3"/>
+<path d="M 684.88 958.08 L 649.88 1011.08 L 719.88 1011.08 Z" fill="white" stroke="#202124" stroke-width="3"/>
+<text x="697.88" y="933.08" font-family="Times New Roman,Times,serif" font-size="18" fill="#202124">0</text>
+<line x1="684.88" y1="945.08" x2="784.49" y2="911.88" stroke="#009E73" stroke-width="5" marker-end="url(#reaction)"/>
+<line x1="684.88" y1="945.08" x2="607.08" y2="971.01" stroke="#E69F00" stroke-width="4" marker-end="url(#temporary)"/>
+<circle cx="684.88" cy="500.92" r="14" fill="white" stroke="#202124" stroke-width="3"/>
+<path d="M 684.88 513.92 L 649.88 566.92 L 719.88 566.92 Z" fill="white" stroke="#202124" stroke-width="3"/>
+<text x="697.88" y="488.92" font-family="Times New Roman,Times,serif" font-size="18" fill="#202124">1</text>
+<line x1="684.88" y1="500.92" x2="762.67" y2="526.85" stroke="#E69F00" stroke-width="4" marker-end="url(#temporary)"/>
+<line x1="684.88" y1="500.92" x2="585.26" y2="467.71" stroke="#009E73" stroke-width="5" marker-end="url(#reaction)"/>
+<circle cx="1351.12" cy="723.00" r="9" fill="#202124"/>
+<text x="1364.12" y="711.00" font-family="Times New Roman,Times,serif" font-size="18" fill="#202124">2</text>
+<line x1="1351.12" y1="723.00" x2="1351.12" y2="828.00" stroke="#00A6D6" stroke-width="5" marker-end="url(#load)"/>
+<line x1="1351.12" y1="723.00" x2="1351.12" y2="641.00" stroke="#E69F00" stroke-width="4" marker-end="url(#temporary)"/>
+<line x1="462.79" y1="1311.0" x2="1573.21" y2="1311.0" stroke="#555" stroke-width="2"/>
+<line x1="462.79" y1="1300.0" x2="462.79" y2="1322.0" stroke="#555" stroke-width="2"/>
+<line x1="1573.21" y1="1300.0" x2="1573.21" y2="1322.0" stroke="#555" stroke-width="2"/>
+<text x="1018.00" y="1299.0" text-anchor="middle" font-family="Times New Roman,Times,serif" font-size="20" fill="#444">fixed problem extent 5.00</text>
+</svg>

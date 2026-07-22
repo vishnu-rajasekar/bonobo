@@ -54,6 +54,10 @@ Freeze benchmark-level meanings for the Michell-style planar benchmark so implem
   loads and solved reactions is zero within tolerance.
 - Local nodal equilibrium should follow the same convention: member, load, and
   reaction vectors around a node must close head-to-tail in force space.
+- In the active VectorGS kernel, the geometric direction away from a node is
+  `direction_sign * unit(force_vector)`: tension (`+1`) follows the stored
+  vector and compression (`-1`) uses the opposite ray. This reproduces the
+  endpoint anchoring used by GDGS without retaining Rhino line objects.
 - Compression/tension labels, member endpoint direction, and viewer glyphs must
   not silently invert this convention. If a display convention differs for
   readability, the artifact must state that it is display-only.
@@ -65,8 +69,24 @@ Freeze benchmark-level meanings for the Michell-style planar benchmark so implem
 
 ## temp_force
 - `temp_force` currently reflects unresolved nodal imbalance used in growth and debug workflows.
+- GDGS Rule 1 is the explicit exception to the usual single-residual pattern:
+  its newly created floating node begins with a rotated temporary force and an
+  equal-and-opposite closing temporary force. Together they initialize its
+  balanced floating-node force state without creating a member.
 - It is not yet a final, fully frozen physical semantics layer.
 - For `v1`, it is the main canonical signal for where equilibrium has not yet been resolved in the implemented workflow.
+
+## Rule 6 closure modes
+- `strict_v1` is the only production closure semantics. It requires bounded,
+  nondegenerate, nonoverlapping, noncrossing connections and requires a final
+  two-force member to be equal-and-opposite and axial.
+- `bounded_permissive_v1` and `unbounded_permissive_v1` are experiment-only
+  envelopes. They approximate selected permissive effects of checked-in GDGS
+  Rule 6, but do not claim line-for-line or Rhino-intersection parity. They must
+  never be described as verified completion merely because active fronts were
+  consumed.
+- The verifier remains independent of the evaluator and rejects non-axial
+  member forces and invalid geometry under every closure mode.
 
 ## member
 - A member is an accepted edge in the canonical graph.

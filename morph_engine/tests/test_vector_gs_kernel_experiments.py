@@ -115,13 +115,12 @@ def test_neutral_policy_contract_determinism_baseline_and_relabel_invariance():
     reference_seeds = [10, 48]
     expected = {
         "10": [
-            "StartGeneration", "CreateNode", "CreateNode", "CreateNode",
-            "ConnectTwoNodes", "CloseStructure", "CloseStructure",
+            "StartGeneration", "CreateNode", "SplitNode", "SplitNode",
+            "ConnectTwoNodes", "CloseStructure",
         ],
         "48": [
-            "StartGeneration", "ConnectTwoNodes", "ConnectTwoNodes",
-            "ConnectTwoNodes", "CreateNode", "CloseStructure",
-            "CloseStructure", "CloseStructure", "EndGeneration",
+            "StartGeneration", "CreateNode", "ExtendNode", "SplitNode",
+            "SplitNode", "CloseStructure", "CloseStructure",
         ],
     }
     observed = {}
@@ -248,23 +247,21 @@ def test_semantic_family_artifacts_are_regenerated_with_complete_matrix_and_trac
     _, trace = kernel.run(make_default_cantilever_scenario(), max_steps=30)
     expected_selected_rule_order = {
         "10": [
-            "StartGeneration", "CreateNode", "CreateNode", "SplitNode", "CreateNode",
+            "StartGeneration", "CreateNode", "CreateNode", "SplitNode", "ConnectTwoNodes",
             "CloseStructure", "CloseStructure",
         ],
         "48": [
-            "StartGeneration", "CreateNode", "SplitNode", "CreateNode", "SplitNode",
+            "StartGeneration", "CreateNode", "CreateNode", "CreateNode",
+            "SplitNode", "CloseStructure", "CloseStructure",
         ],
     }
     expected_proposal_order = [
         ["CreateNode", ["0"]],
         ["SplitNode", ["0"]],
-        ["ConnectTwoNodes", ["0", "1"]],
         ["CreateNode", ["1"]],
         ["SplitNode", ["1"]],
-        ["ConnectTwoNodes", ["1", "0"]],
         ["CreateNode", ["2"]],
         ["SplitNode", ["2"]],
-        ["ConnectTwoNodes", ["2", "0"]],
     ]
     observed_selected_rule_order = {}
     observed_proposal_order = {}
@@ -567,7 +564,7 @@ def test_kernel_cli_exports_step_budget_to_run_and_batch_artifacts(tmp_path, mon
             "--steps",
             "3",
             "--growth-limit",
-            "1",
+            "4",
             "--policy-id",
             "rule_uniform_random_v1",
             "--output-dir",
@@ -583,7 +580,7 @@ def test_kernel_cli_exports_step_budget_to_run_and_batch_artifacts(tmp_path, mon
     assert run_payload["step_budget"] == 3
     assert run_payload["termination_reason"] == "step_budget_exhausted"
     assert json.loads(summary_path.read_text())["step_budget"] == 3
-    assert json.loads(summary_path.read_text())["growth_limit"] == 1
+    assert json.loads(summary_path.read_text())["growth_limit"] == 4
 
 
 def test_run_kernel_episode_threads_policy_id_to_engine(monkeypatch):

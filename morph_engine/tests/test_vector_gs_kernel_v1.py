@@ -18,8 +18,13 @@ from morph_engine.vector_gs_kernel_v1.metrics import compute_kernel_metrics
 from morph_engine.vector_gs_kernel_v1.export import export_run
 from morph_engine.vector_gs_kernel_v1.operators import connect_two_forces
 from morph_engine.vector_gs_kernel_v1.operators import connect_two_forces_at_existing_hub
+from morph_engine.vector_gs_kernel_v1.operators import BOUNDED_PERMISSIVE_CLOSURE_MODE
+from morph_engine.vector_gs_kernel_v1.operators import UNBOUNDED_PERMISSIVE_CLOSURE_MODE
 from morph_engine.vector_gs_kernel_v1.operators import closure_ray_candidate
 from morph_engine.vector_gs_kernel_v1.operators import equilibrate_node
+from morph_engine.vector_gs_kernel_v1.operators import flip_temp_force_dir
+from morph_engine.vector_gs_kernel_v1.operators import get_line_of_action
+from morph_engine.vector_gs_kernel_v1.operators import reverse_force
 from morph_engine.vector_gs_kernel_v1.operators import segment_is_admissible
 from morph_engine.vector_gs_kernel_v1.operators import structural_completion_reason
 from morph_engine.vector_gs_kernel_v1.rules import RuleProposal
@@ -186,6 +191,36 @@ def test_member_force_diagnostics_report_endpoint_class_mismatch():
     assert "endpoint_class_mismatch" in diagnostics["members"][0]["validation_reasons"]
 
 
+def test_member_force_diagnostics_report_force_class_axis_mismatch():
+    node_a = Node(
+        "a",
+        [0.0, 0.0, 0.0],
+        NodeType.FLOAT,
+        [Force([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], ForceKind.MEMBER, ForceDirection.COMPRESSION, "m0")],
+        False,
+    )
+    node_b = Node(
+        "b",
+        [1.0, 0.0, 0.0],
+        NodeType.FLOAT,
+        [Force([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], ForceKind.MEMBER, ForceDirection.COMPRESSION, "m0")],
+        False,
+    )
+    member = Member(
+        "m0",
+        "a",
+        "b",
+        Force([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], ForceKind.MEMBER, ForceDirection.COMPRESSION, "m0"),
+    )
+
+    diagnostics = compute_kernel_metrics(Assembly([node_a, node_b], [member], BOUNDARY))[
+        "member_force_diagnostics"
+    ]
+
+    assert diagnostics["all_classifications_valid"] is False
+    assert "force_class_axis_mismatch" in diagnostics["members"][0]["validation_reasons"]
+
+
 def test_extend_node_rule_adds_member_and_node():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO
@@ -198,6 +233,34 @@ def test_extend_node_rule_adds_member_and_node():
 
     assert len(assembly.nodes) == 4
     assert len(assembly.members) == 1
+
+
+def test_extend_node_uses_gdgs_compression_ray_and_action_reaction_pair():
+    source = _active_temp_node(
+        "source",
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        ForceDirection.COMPRESSION,
+    )
+    source.type = NodeType.END
+    assembly = Assembly(
+        [source],
+        [],
+        {"min": [-2.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0]},
+        state=GenerationState.GO,
+    )
+    rule = ExtendNodeRule(min_length=1.0, max_length=1.0)
+
+    proposal = rule.propose(assembly, source, __import__("random").Random(0))[0]
+    rule.apply(assembly, proposal, __import__("random").Random(0))
+
+    created = assembly.nodes[-1]
+    assert created.coordinate == [-1.0, 0.0, 0.0]
+    assert source.member_forces()[0].vector == [2.0, 0.0, 0.0]
+    assert created.member_forces()[0].vector == [-2.0, 0.0, 0.0]
+    assert source.member_forces()[0].direction == ForceDirection.COMPRESSION
+    diagnostics = compute_kernel_metrics(assembly)["member_force_diagnostics"]
+    assert diagnostics["all_classifications_valid"] is True
 
 
 def test_rule_parameter_configuration_is_recorded_and_uses_growth_counter():
@@ -244,15 +307,16 @@ def test_extend_node_does_not_propose_out_of_bounds_member():
     assembly.state = GenerationState.GO
     support = assembly.node("0")
     support.type = NodeType.END
-    rule = ExtendNodeRule(min_length=2.0, max_length=2.0)
+    rule = ExtendNodeRule(min_length=10.0, max_length=10.0)
 
     assert rule.propose(assembly, support, __import__("random").Random(0)) == []
 
 
-def test_create_node_propagates_temporary_force_state_and_member():
+def test_create_node_initializes_disconnected_balanced_gdgs_temp_forces():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO
     load = assembly.node("2")
+    selected_before = load.to_data()
     rule = CreateNodeRule(
         min_length=0.5,
         max_length=0.5,
@@ -265,14 +329,68 @@ def test_create_node_propagates_temporary_force_state_and_member():
     rule.apply(assembly, proposal, __import__("random").Random(0))
 
     created = assembly.nodes[-1]
-    assert created.type == NodeType.END
-    assert len(assembly.members) == 1
-    assert len(created.member_forces()) == 1
-    assert created.get_temp_force() is not None
-    assert created.member_forces()[0].vector == pytest.approx([0.0, -5.0, 0.0])
-    assert created.get_temp_force().vector == pytest.approx([0.0, 5.0, 0.0])
+    assert created.type == NodeType.FLOAT
+    assert len(assembly.members) == 0
+    assert len(created.member_forces()) == 0
+    assert len(created.temp_forces()) == 2
+    assert created.coordinate == pytest.approx([3.0, -0.5, 0.0])
+    assert sorted(force.vector for force in created.temp_forces()) == [
+        [0.0, -2.0, 0.0],
+        [0.0, 2.0, 0.0],
+    ]
+    assert all(
+        force.direction == ForceDirection.COMPRESSION
+        for force in created.temp_forces()
+    )
+    assert created.local_resultant() == [0.0, 0.0, 0.0]
+    assert load.to_data() == selected_before
     assert ExtendNodeRule(min_length=0.25, max_length=0.25).applicable_to(assembly, created)
     assert assembly.history[-1].params["rotation"] == 0.0
+    assert assembly.history[-1].summary["initial_temp_force_vector"] == [
+        0.0,
+        2.0,
+        0.0,
+    ]
+    assert assembly.history[-1].summary["closing_temp_force_vector"] == [
+        -0.0,
+        -2.0,
+        -0.0,
+    ]
+    assert created.get_temp_force().metadata["temporary_force_role"] == "actionable_front"
+    assert created.get_temp_force().vector == [0.0, 2.0, 0.0]
+    assert get_line_of_action(created)["direction"] == [0.0, -1.0, 0.0]
+
+
+def test_create_node_actionable_front_tracks_rotation_not_force_sort_order():
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    rule = CreateNodeRule(
+        min_length=0.5,
+        max_length=0.5,
+        min_angle=0.0,
+        max_angle=0.0,
+        min_rotation=0.0,
+        max_rotation=0.0,
+    )
+    proposal = RuleProposal(
+        rule.name,
+        ["2"],
+        {"length": 0.5, "angle": 0.0, "rotation": 0.5 * __import__("math").pi},
+        rule.weight,
+    )
+
+    rule.apply(assembly, proposal, __import__("random").Random(0))
+
+    created = assembly.nodes[-1]
+    assert created.get_temp_force().vector == pytest.approx([-2.0, 0.0, 0.0])
+    assert get_line_of_action(created)["direction"] == pytest.approx([1.0, 0.0, 0.0])
+    extension = ExtendNodeRule(min_length=0.25, max_length=0.25).propose(
+        assembly, created, __import__("random").Random(0)
+    )[0]
+    ExtendNodeRule(min_length=0.25, max_length=0.25).apply(
+        assembly, extension, __import__("random").Random(0)
+    )
+    assert assembly.members[-1].force.vector == pytest.approx([-2.0, 0.0, 0.0])
 
 
 def test_create_node_does_not_propose_out_of_bounds_node():
@@ -280,8 +398,8 @@ def test_create_node_does_not_propose_out_of_bounds_node():
     assembly.state = GenerationState.GO
     support = assembly.node("0")
     rule = CreateNodeRule(
-        min_length=2.0,
-        max_length=2.0,
+        min_length=10.0,
+        max_length=10.0,
         min_angle=0.0,
         max_angle=0.0,
         min_rotation=0.0,
@@ -293,7 +411,7 @@ def test_create_node_does_not_propose_out_of_bounds_node():
     assert assembly.to_data() == before
 
 
-def test_create_node_rotation_controls_collinear_member_direction():
+def test_create_node_rotation_controls_temp_force_not_node_placement():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO
     load = assembly.node("2")
@@ -309,10 +427,11 @@ def test_create_node_rotation_controls_collinear_member_direction():
     rule.apply(assembly, proposal, __import__("random").Random(0))
 
     created = assembly.nodes[-1]
-    assert created.coordinate == pytest.approx([2.5, 0.0, 0.0])
-    assert assembly.members[-1].force.vector == pytest.approx([-5.0, 0.0, 0.0])
-    assert created.member_forces()[0].vector == pytest.approx([5.0, 0.0, 0.0])
-    assert created.get_temp_force().vector == pytest.approx([-5.0, 0.0, 0.0])
+    assert created.coordinate == pytest.approx([3.0, -0.5, 0.0])
+    assert len(assembly.members) == 0
+    vectors = sorted(created.temp_forces(), key=lambda force: force.vector[0])
+    assert vectors[0].vector == pytest.approx([-2.0, 0.0, 0.0])
+    assert vectors[1].vector == pytest.approx([2.0, 0.0, 0.0])
 
 
 def test_split_preserves_boundary_node_type_and_force():
@@ -337,7 +456,7 @@ def test_split_does_not_propose_out_of_bounds_branches():
     assembly = make_default_cantilever_scenario()
     assembly.state = GenerationState.GO
     support = assembly.node("0")
-    rule = SplitNodeRule(min_length=2.0, max_length=2.0, min_angle=0.2, max_angle=0.2)
+    rule = SplitNodeRule(min_length=10.0, max_length=10.0, min_angle=0.2, max_angle=0.2)
 
     assert rule.propose(assembly, support, __import__("random").Random(0)) == []
 
@@ -453,6 +572,78 @@ def test_gdgs_two_front_close_consumes_temp_forces_and_remains_in_close():
     assert metrics["benchmark_validity"]["zero_length_member_count"] == 0
 
 
+def test_strict_two_front_close_rejects_non_axial_force_pair():
+    first = _active_temp_node("a", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    second = _active_temp_node("b", [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])
+    assembly = Assembly([first, second], [], BOUNDARY, state=GenerationState.CLOSE)
+
+    assert CloseStructureRule().propose(assembly, first, None) == []
+
+
+@pytest.mark.parametrize(
+    "closure_mode",
+    [BOUNDED_PERMISSIVE_CLOSURE_MODE, UNBOUNDED_PERMISSIVE_CLOSURE_MODE],
+)
+def test_gdgs_parity_modes_expose_permissive_two_front_resolution(closure_mode):
+    first = _active_temp_node("a", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    second = _active_temp_node("b", [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])
+    assembly = Assembly([first, second], [], BOUNDARY, state=GenerationState.CLOSE)
+    rule = CloseStructureRule(closure_mode=closure_mode)
+
+    proposals = rule.propose(assembly, first, None)
+
+    assert len(proposals) == 1
+    rule.apply(assembly, proposals[0], __import__("random").Random(0))
+    assert not assembly.active_nodes()
+    assert compute_kernel_metrics(assembly)["member_force_diagnostics"][
+        "invalid_classification_count"
+    ] > 0
+
+
+def test_rule_parameter_configuration_records_closure_semantics():
+    configuration = RuleParameterConfiguration(
+        configuration_id="bounded_parity",
+        closure_mode=BOUNDED_PERMISSIVE_CLOSURE_MODE,
+    )
+
+    assert configuration.to_data()["closure_mode"] == BOUNDED_PERMISSIVE_CLOSURE_MODE
+    with pytest.raises(ValueError, match="unsupported closure mode"):
+        RuleParameterConfiguration(closure_mode="silent_relaxation")
+
+
+def test_default_kernel_never_selects_experiment_only_closure_semantics():
+    kernel = VectorGSKernelV1(seed=0)
+    close_rule = next(rule for rule in kernel.rules if rule.name == "CloseStructure")
+
+    assert close_rule.closure_mode == "strict_v1"
+    assert kernel.rule_parameter_configuration.to_data()["closure_mode"] == "strict_v1"
+
+
+def test_unbounded_permissive_envelope_is_explicit_for_out_of_domain_intersection():
+    source = _active_temp_node("a", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    target = _active_temp_node("b", [2.0, 1.0, 0.0], [0.0, -1.0, 0.0])
+    assembly = Assembly(
+        [source, target],
+        [],
+        {"min": [-1.0, -1.0, 0.0], "max": [1.0, 1.0, 0.0]},
+        state=GenerationState.CLOSE,
+    )
+
+    strict = closure_ray_candidate(source, target, assembly, 1, 1)
+    permissive = closure_ray_candidate(
+        source,
+        target,
+        assembly,
+        1,
+        1,
+        closure_mode=UNBOUNDED_PERMISSIVE_CLOSURE_MODE,
+    )
+
+    assert strict["rejection_reason"] == "intersection_outside_bounds"
+    assert permissive["rejection_reason"] is None
+    assert permissive["intersection"] == pytest.approx([2.0, 0.0, 0.0])
+
+
 def test_progressive_closure_can_reuse_existing_third_node():
     node_a = _active_temp_node("a", [0.0, 0.0, 0.0], [1.0, 1.0, 0.0])
     node_b = _active_temp_node("b", [2.0, 0.0, 0.0], [-1.0, 1.0, 0.0])
@@ -485,7 +676,12 @@ def test_existing_hub_closure_preserves_forces_and_endpoint_equilibrium():
         NodeType.FLOAT,
         forces=[
             Force([0.0, 0.0, 0.0], [-1.0, -1.0, 0.0], ForceKind.APPLIED),
-            Force([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], ForceKind.TEMPORARY),
+            Force(
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                ForceKind.TEMPORARY,
+                ForceDirection.TENSION,
+            ),
         ],
         active=True,
     )
@@ -495,7 +691,12 @@ def test_existing_hub_closure_preserves_forces_and_endpoint_equilibrium():
         NodeType.FLOAT,
         forces=[
             Force([2.0, 0.0, 0.0], [1.0, -1.0, 0.0], ForceKind.APPLIED),
-            Force([2.0, 0.0, 0.0], [-1.0, 1.0, 0.0], ForceKind.TEMPORARY),
+            Force(
+                [2.0, 0.0, 0.0],
+                [-1.0, 1.0, 0.0],
+                ForceKind.TEMPORARY,
+                ForceDirection.TENSION,
+            ),
         ],
         active=True,
     )
@@ -584,14 +785,77 @@ def test_michell_three_force_close_reuses_load_node_and_awaits_verification():
     assert metrics["benchmark_complete"] is True
 
 
-def _active_temp_node(node_id, coordinate, vector):
+def _active_temp_node(
+    node_id,
+    coordinate,
+    vector,
+    direction=ForceDirection.TENSION,
+):
     return Node(
         node_id,
         list(coordinate),
         NodeType.FLOAT,
-        [Force(list(coordinate), list(vector), ForceKind.TEMPORARY)],
+        [
+            Force(
+                list(coordinate),
+                list(vector),
+                ForceKind.TEMPORARY,
+                direction,
+            )
+        ],
         True,
     )
+
+
+def test_gdgs_line_of_action_uses_force_class_to_select_outward_ray():
+    tension = _active_temp_node(
+        "tension",
+        [0.0, 0.0, 0.0],
+        [3.0, 4.0, 0.0],
+        ForceDirection.TENSION,
+    )
+    compression = _active_temp_node(
+        "compression",
+        [0.0, 0.0, 0.0],
+        [3.0, 4.0, 0.0],
+        ForceDirection.COMPRESSION,
+    )
+
+    assert get_line_of_action(tension)["direction"] == pytest.approx(
+        [0.6, 0.8, 0.0]
+    )
+    assert get_line_of_action(compression)["direction"] == pytest.approx(
+        [-0.6, -0.8, 0.0]
+    )
+
+
+def test_gdgs_flip_temp_direction_preserves_force_vector_and_flips_ray():
+    node = _active_temp_node(
+        "node",
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        ForceDirection.COMPRESSION,
+    )
+
+    flip_temp_force_dir(node)
+
+    assert node.get_temp_force().vector == [2.0, 0.0, 0.0]
+    assert node.get_temp_force().direction == ForceDirection.TENSION
+    assert get_line_of_action(node)["direction"] == [1.0, 0.0, 0.0]
+
+
+def test_gdgs_reverse_force_preserves_outward_line_direction():
+    original = Force(
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        ForceKind.MEMBER,
+        ForceDirection.TENSION,
+    )
+
+    reversed_force = reverse_force(original)
+
+    assert reversed_force.vector == [-2.0, 0.0, 0.0]
+    assert reversed_force.direction == ForceDirection.COMPRESSION
 
 
 @pytest.mark.parametrize("intersection", ([0.0, 0.0, 0.0], [1e-10, 0.0, 0.0]))
@@ -765,6 +1029,40 @@ def test_connect_two_forces_rejects_self_connection_and_existing_edge():
     before = assembly.to_data()
     assert connect_two_forces(node_a, node_b, assembly, [1.0, 1.0, 0.0]) is False
     assert assembly.to_data() == before
+
+
+def test_gdgs_rule4_uses_nearest_float_or_end_nodes_and_compression_actions():
+    node_a = _active_temp_node("a", [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    node_b = _active_temp_node("b", [2.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    farther = _active_temp_node("c", [4.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    assembly = Assembly(
+        [node_a, node_b, farther],
+        [],
+        {"min": [-1.0, -1.0, 0.0], "max": [5.0, 1.0, 0.0]},
+        state=GenerationState.GO,
+    )
+    rule = ConnectTwoNodesRule(radius=10.0, factor=0.5)
+
+    proposal = rule.propose(assembly, node_a, __import__("random").Random(0))[0]
+    assert proposal.target_node_ids == ["a", "b"]
+    rule.apply(assembly, proposal, __import__("random").Random(0))
+
+    assert node_a.member_forces()[-1].vector == [-1.0, 0.0, 0.0]
+    assert node_b.member_forces()[-1].vector == [1.0, 0.0, 0.0]
+    assert node_a.member_forces()[-1].direction == ForceDirection.COMPRESSION
+    assert node_b.member_forces()[-1].direction == ForceDirection.COMPRESSION
+    assert node_a.type == NodeType.CORNER
+    assert node_b.type == NodeType.CORNER
+    diagnostics = compute_kernel_metrics(assembly)["member_force_diagnostics"]
+    assert diagnostics["all_classifications_valid"] is True
+
+
+def test_gdgs_rule4_rejects_support_load_and_corner_as_selected_nodes():
+    assembly = make_default_cantilever_scenario()
+    assembly.state = GenerationState.GO
+    rule = ConnectTwoNodesRule(radius=10.0)
+
+    assert all(rule.propose(assembly, node, __import__("random").Random(0)) == [] for node in assembly.nodes)
 
 
 def test_connection_segment_rejects_crossing_existing_member_without_mutation():
@@ -1615,9 +1913,10 @@ def test_complete_phase_family_matrix_is_enforced_before_policy_selection(
 @pytest.mark.parametrize(
     "seed,expected_selected_rules",
     [
-        (10, ["StartGeneration", "CreateNode", "CreateNode", "SplitNode", "CreateNode",
+        (10, ["StartGeneration", "CreateNode", "CreateNode", "SplitNode", "ConnectTwoNodes",
               "CloseStructure", "CloseStructure"]),
-        (48, ["StartGeneration", "CreateNode", "SplitNode", "CreateNode", "SplitNode"]),
+        (48, ["StartGeneration", "CreateNode", "CreateNode", "CreateNode",
+              "SplitNode", "CloseStructure", "CloseStructure"]),
     ],
 )
 def test_paired_reference_seeds_preserve_proposal_and_selected_rule_order(
@@ -1631,13 +1930,10 @@ def test_paired_reference_seeds_preserve_proposal_and_selected_rule_order(
     expected_proposal_order = [
         ("CreateNode", ("0",)),
         ("SplitNode", ("0",)),
-        ("ConnectTwoNodes", ("0", "1")),
         ("CreateNode", ("1",)),
         ("SplitNode", ("1",)),
-        ("ConnectTwoNodes", ("1", "0")),
         ("CreateNode", ("2",)),
         ("SplitNode", ("2",)),
-        ("ConnectTwoNodes", ("2", "0")),
     ]
     assert [
         (proposal.rule_name, tuple(proposal.target_node_ids)) for proposal in proposals
@@ -1672,7 +1968,7 @@ def test_paired_reference_seeds_preserve_proposal_and_selected_rule_order(
 def test_phase_machine_completes_after_growth_and_progressive_closure():
     assembly = make_default_cantilever_scenario()
     final, trace = VectorGSKernelV1(
-        seed=48,
+        seed=5,
         policy_id=GDGS_NODE_RULE_UNIFORM_POLICY_ID,
         growth_limit=4,
     ).run(assembly, max_steps=30)
@@ -1691,7 +1987,7 @@ def test_phase_machine_completes_after_growth_and_progressive_closure():
     assert final.state == GenerationState.END
     assert final.metadata["termination_reason"] == "completed"
     assert final.metadata["growth_step_count"] == 4
-    assert final.metadata["closure_step_count"] == 3
+    assert final.metadata["closure_step_count"] == 4
     assert all(step["rule"] != "CloseStructure" for step in trace if step["phase_before"] == "grow")
     assert all(
         step["rule"] in {None, "CloseStructure"}
@@ -1760,7 +2056,7 @@ def test_phase_machine_verification_is_independent_of_evaluator(monkeypatch):
     monkeypatch.setattr(metrics_module, "compute_kernel_metrics", evaluator_must_not_run_during_generation)
 
     final, trace = VectorGSKernelV1(
-        seed=48,
+        seed=5,
         policy_id=GDGS_NODE_RULE_UNIFORM_POLICY_ID,
         growth_limit=4,
     ).run(make_default_cantilever_scenario(), max_steps=30)

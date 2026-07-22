@@ -90,6 +90,15 @@ class Node:
 
     def get_temp_force(self):
         temps = self.temp_forces()
+        actionable = [
+            force
+            for force in temps
+            if force.metadata.get("temporary_force_role") == "actionable_front"
+        ]
+        if len(actionable) > 1:
+            raise ValueError("node has multiple actionable temporary-force fronts")
+        if actionable:
+            return actionable[0]
         return temps[0] if temps else None
 
     def remove_temp_forces(self):

@@ -424,6 +424,20 @@ def compute_member_force_diagnostics(assembly, tolerance=DEFAULT_TOLERANCE):
                     )
                     if cross > tolerance * axis_magnitude * magnitude_value:
                         reasons.append("force_not_collinear_with_member")
+                    expected_start_direction = _scale(
+                        axis,
+                        float(force.direction) / axis_magnitude,
+                    )
+                    actual_force_direction = _scale(
+                        force.vector,
+                        1.0 / magnitude_value,
+                    )
+                    if not _vectors_close(
+                        actual_force_direction,
+                        expected_start_direction,
+                        tolerance,
+                    ):
+                        reasons.append("force_class_axis_mismatch")
 
                 start_force, start_match = _endpoint_member_force(
                     start, member.member_id, force.vector, tolerance
@@ -495,7 +509,12 @@ def compute_kernel_metrics(assembly, trace=None):
     validity = compute_kernel_validity(assembly)
     boundary_force_polygon = _boundary_force_polygon(assembly)
     member_force_diagnostics = compute_member_force_diagnostics(assembly)
-    benchmark_complete = equilibrium_reached and support["support_connected"] and validity["geometrically_valid"]
+    benchmark_complete = (
+        equilibrium_reached
+        and support["support_connected"]
+        and validity["geometrically_valid"]
+        and member_force_diagnostics["invalid_classification_count"] == 0
+    )
     selected = [step for step in trace if step.get("proposal") is not None]
     entropy_counts = Counter(step["entropy_class"] for step in selected)
     front_trajectory = []
