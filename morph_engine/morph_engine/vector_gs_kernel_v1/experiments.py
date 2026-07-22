@@ -3,6 +3,7 @@ from collections import Counter
 from time import perf_counter
 
 from .engine import GDGS_NODE_RULE_UNIFORM_POLICY_ID
+from .engine import ENTROPY_CONVERGENT_POLICY_ID
 from .engine import VectorGSKernelV1
 from .metrics import compute_kernel_metrics
 from .guidance import GREEDY_SCORE
@@ -14,9 +15,22 @@ from .guidance import MemberLengthGoal
 from .guidance import CrossingAvoidanceGoal, DesignDomainGoal, NodeAngleRangeGoal
 from .guidance import NodeValenceRangeGoal, TotalLoadPathGoal
 from .scenarios import make_default_cantilever_scenario
+from .scenarios import make_michell_diversity_cantilever_scenario
+from .learning import MINIMAL_TABULAR_Q_POLICY_ID
+from .learning import TabularQLearner, TabularProposalPolicy
+from .learning import characteristic_length, objective_values, transition_reward
 
 
 DEFAULT_POLICY_ID = GDGS_NODE_RULE_UNIFORM_POLICY_ID
+
+PHASE_10_POLICY_IDS = (
+    GDGS_NODE_RULE_UNIFORM_POLICY_ID, ENTROPY_CONVERGENT_POLICY_ID,
+    "member_length_hard_mask_v1", MINIMAL_TABULAR_Q_POLICY_ID,
+)
+PHASE_10_TRAINING_SEEDS = tuple(range(1000, 1100))
+PHASE_10_VALIDATION_SEEDS = tuple(range(1100, 1125))
+PHASE_10_HELD_OUT_SEEDS = tuple(range(2000, 2100))
+PHASE_10_CHECKPOINTS = (25, 50, 75, 100)
 
 MEMBER_LENGTH_STRATEGIES = (
     "neutral", "hard_mask", "soft_greedy", "soft_stochastic",
@@ -282,6 +296,93 @@ def run_member_length_episode(*, seed, strategy_id, maximum_length, max_steps=12
         "termination_reason": final_assembly.metadata.get("termination_reason"),
         "assembly": final_assembly, "trace": list(trace), "metrics": metrics,
     }
+
+
+def run_minimal_rl_episode(*, seed, policy_id, learner=None, learn=False,
+                           epsilon=0.0, maximum_length=1.5, max_steps=12,
+                           scenario_builder=None):
+    """Run one Phase-10 comparator through the unchanged feasible-proposal seam."""
+    if policy_id not in PHASE_10_POLICY_IDS:
+        raise ValueError("unsupported Phase-10 policy: {0}".format(policy_id))
+    builder = scenario_builder or make_default_cantilever_scenario
+    assembly = builder()
+    initial_objectives = objective_values(assembly, maximum_length)
+    kernel_policy = (ENTROPY_CONVERGENT_POLICY_ID if policy_id == ENTROPY_CONVERGENT_POLICY_ID
+                     else DEFAULT_POLICY_ID)
+    kernel = VectorGSKernelV1(seed=int(seed), policy_id=kernel_policy)
+    learning_policy = None
+    if policy_id == "member_length_hard_mask_v1":
+        kernel.policy = _MemberLengthPolicy(assembly, kernel.policy, "hard_mask", maximum_length)
+    elif policy_id == MINIMAL_TABULAR_Q_POLICY_ID:
+        learning_policy = TabularProposalPolicy(
+            assembly, learner or TabularQLearner(), epsilon=epsilon, learn=learn,
+            maximum_length=maximum_length)
+        kernel.policy = learning_policy
+    started = perf_counter()
+    final, trace = kernel.run(assembly, max_steps=int(max_steps))
+    elapsed = perf_counter() - started
+    raw = compute_kernel_metrics(final, trace=trace)
+    completion = bool(raw.get("benchmark_complete"))
+    validity = bool(raw.get("benchmark_validity", {}).get("geometrically_valid"))
+    dead_end = not completion and final.metadata.get("termination_reason") not in (
+        "equilibrium_reached", "completed")
+    if learning_policy is not None:
+        reward = learning_policy.finish(final, trace)
+    else:
+        value, components = transition_reward(
+            initial_objectives, objective_values(final, maximum_length),
+            completion=completion, dead_end=dead_end)
+        reward = {"episode_reward": value, "reward_components": [components],
+                  "observation_examples": []}
+    objectives = objective_values(final, maximum_length)
+    return {
+        "phase_id": "phase-10", "seed": int(seed), "policy_id": policy_id,
+        "comparator_id": policy_id,
+        "problem_id": assembly.metadata.get("problem_id", "kernel_scenario"),
+        "step_budget": int(max_steps), "termination_reason": final.metadata.get("termination_reason"),
+        "runtime_seconds": elapsed,
+        "metrics": {"completion": completion, "validity": validity, "dead_end": dead_end,
+                    "diversity_signature": raw.get("topology_signature"),
+                    "member_length_objective": objectives["member_length"],
+                    "total_load_path_objective": objectives["total_load_path"],
+                    "member_count": raw.get("member_count"),
+                    "episode_reward": reward["episode_reward"]},
+        "reward_record": reward, "trace": list(trace), "assembly": final.to_data(),
+    }
+
+
+def train_minimal_tabular_q(*, maximum_length=1.5, max_steps=12):
+    """Train on frozen seeds; select only among frozen checkpoints by validation."""
+    learner = TabularQLearner(alpha=.25, gamma=.9)
+    checkpoints, curve = {}, []
+    started = perf_counter()
+    for episode, seed in enumerate(PHASE_10_TRAINING_SEEDS, 1):
+        epsilon = .30 + (.05 - .30) * (episode - 1) / 99.0
+        row = run_minimal_rl_episode(
+            seed=seed, policy_id=MINIMAL_TABULAR_Q_POLICY_ID, learner=learner,
+            learn=True, epsilon=epsilon, maximum_length=maximum_length, max_steps=max_steps)
+        curve.append({"episode": episode, "seed": seed, "epsilon": epsilon,
+                      "reward": row["metrics"]["episode_reward"],
+                      "completion": row["metrics"]["completion"],
+                      "q_entry_count": len(learner.values)})
+        if episode in PHASE_10_CHECKPOINTS:
+            checkpoints[episode] = learner.copy()
+    validation = []
+    for checkpoint in PHASE_10_CHECKPOINTS:
+        candidate = checkpoints[checkpoint]
+        rows = [run_minimal_rl_episode(
+            seed=seed, policy_id=MINIMAL_TABULAR_Q_POLICY_ID, learner=candidate,
+            maximum_length=maximum_length, max_steps=max_steps)
+            for seed in PHASE_10_VALIDATION_SEEDS]
+        validation.append({"checkpoint_episode": checkpoint,
+                           "mean_reward": sum(row["metrics"]["episode_reward"] for row in rows) / len(rows),
+                           "completion_rate": sum(row["metrics"]["completion"] for row in rows) / len(rows),
+                           "validity_rate": sum(row["metrics"]["validity"] for row in rows) / len(rows)})
+    # Frozen deterministic rule: maximum validation reward, then earliest checkpoint.
+    selected = max(validation, key=lambda row: (row["mean_reward"], -row["checkpoint_episode"]))
+    return {"learner": checkpoints[selected["checkpoint_episode"]], "learning_curve": curve,
+            "validation": validation, "selected_checkpoint": selected["checkpoint_episode"],
+            "training_seconds": perf_counter() - started}
 
 
 def run_kernel_episode(

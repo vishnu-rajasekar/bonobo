@@ -23,6 +23,8 @@ from .rules import ActionProposal
 from .rules import RuleParameterConfiguration
 from .scenarios import make_default_cantilever_scenario
 from .scenarios import ReactionAngleConfiguration
+from .learning import MINIMAL_TABULAR_Q_POLICY_ID
+from .learning import TabularQLearner
 
 __all__ = [
     "Assembly",
@@ -50,4 +52,6 @@ __all__ = [
     "ENTROPY_STAGNANT_POLICY_ID",
     "default_rules",
     "make_default_cantilever_scenario",
+    "MINIMAL_TABULAR_Q_POLICY_ID",
+    "TabularQLearner",
 ]
