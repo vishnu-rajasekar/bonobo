@@ -69,7 +69,7 @@ NEUTRAL_POLICY_IDS = (
 PHASE_05_BASELINE = "5745e543a1050a930696c3931c70781c3d8c526a"
 ENTROPY_CLASSES = ("convergence", "stagnation", "divergence")
 RERUN_IDS = ("rerun-1", "rerun-2")
-BASELINE_COMMIT = "f41b45036f10bce81e968a95c0f986fb90fd3b11"
+BASELINE_COMMIT = "531f9627b07b3c0f4e36d8a33fc330343b4488a4"
 
 
 def _sha256(path):

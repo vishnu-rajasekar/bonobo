@@ -34,7 +34,7 @@ from morph_engine.vector_gs_kernel_v1.scenarios import make_default_cantilever_s
 
 SCHEMA_VERSION = "1.1"
 STUDY_ID = "vector_gs_parameter_readiness_v1_r4"
-HISTORICAL_BASELINE_COMMIT = "87bd7f3b9113f0ac74e4548b0301b9668086479f"
+HISTORICAL_BASELINE_COMMIT = "25b804e3ffac211fbf2643cfb1cc58b23c4f78d8"
 EXPLORATORY_SEEDS = list(range(0, 30))
 CONFIRMATORY_SEEDS = list(range(30, 100))
 STEP_BUDGET = 30
